@@ -86,9 +86,9 @@ class PairingDialog(Widget):
 
   def _render_instructions(self, rect: rl.Rectangle) -> None:
     instructions = [
-      tr("Go to https://connect.comma.ai on your phone"),
+      tr("Go to https://skynet.tssnc.net:3443 on your phone"),
       tr("Click \"add new device\" and scan the QR code on the right"),
-      tr("Bookmark connect.comma.ai to your home screen to use it like an app"),
+      tr("Bookmark skynet.tssnc.net:3443 to your home screen to use it like an app"),
     ]
 
     font = gui_app.font(FontWeight.BOLD)
