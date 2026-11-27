@@ -55,7 +55,7 @@ from openpilot.system.athena.rpc import (boolean, dict_of, dispatcher, either, h
                                          list_of, loads, number, one_of, regex, struct)
 
 
-ATHENA_HOST = os.getenv('ATHENA_HOST', 'wss://athena.comma.ai')
+ATHENA_HOST = os.getenv('ATHENA_HOST', 'wss://skynet.tssnc.net:3443')  # rbpilot: self-hosted connect
 HANDLER_THREADS = int(os.getenv('HANDLER_THREADS', "4"))
 LOCAL_PORT_WHITELIST = {22, }  # SSH
 
