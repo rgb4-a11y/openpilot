@@ -4,7 +4,7 @@ import requests
 import threading
 import time
 
-from openpilot.common.api import Api, api_get
+from openpilot.common.api import Api, CONNECT_URL, api_get
 from openpilot.common.params import Params
 from openpilot.common.realtime import drop_realtime
 from openpilot.common.swaglog import cloudlog
@@ -113,7 +113,7 @@ class PrimeState:
     except Exception:
       cloudlog.exception("Failed to get pairing token")
       token = ""
-    return f"https://connect.comma.ai/?pair={token}"
+    return f"{CONNECT_URL}/?pair={token}"  # rbpilot: self-hosted connect
 
   def set_type(self, prime_type: PrimeType) -> None:
     with self._lock:

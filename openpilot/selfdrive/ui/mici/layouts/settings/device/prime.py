@@ -1,6 +1,7 @@
 import raylib_nb as rl
 import time
 
+from openpilot.common.api import CONNECT_URL
 from openpilot.common.params import Params
 from openpilot.selfdrive.ui.mici.widgets.button import BigButton, GreyBigButton
 from openpilot.selfdrive.ui.mici.widgets.info import InfoLayoutMici
@@ -84,8 +85,8 @@ class PrimeManagementScroller(NavScroller):
 
   def _get_prime_url(self) -> str:
     if dongle_id := self._params.get("DongleId"):
-      return f"https://connect.comma.ai/{dongle_id}/prime"
-    return "https://connect.comma.ai"
+      return f"{CONNECT_URL}/{dongle_id}"
+    return CONNECT_URL
 
   def _update_state(self):
     super()._update_state()
@@ -122,7 +123,7 @@ class PrimeScroller(NavScroller):
       self._scroller.scroll_indicator_start_after = self._qr
       self._scroller.add_widgets([
         self._qr,
-        GreyBigButton("finish setup", "scan QR code or visit connect.comma.ai",
+        GreyBigButton("finish setup", "scan QR code or visit skynet.tssnc.net:3443",
                       gui_app.texture("icons_mici/settings/device/green_settings.png", 64, 64)),
         GreyBigButton("", "connect lets you review recent driving footage and bookmark events."),
       ])
