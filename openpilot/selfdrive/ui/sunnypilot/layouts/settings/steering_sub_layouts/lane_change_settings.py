@@ -58,7 +58,17 @@ class LaneChangeSettingsLayout(Widget):
       description=lambda: tr("Blocks the lane change if the model sees a road edge on your signaled side."),
     )
 
+    self._tap_lane_change = toggle_item_sp(
+      param="BlinkerTapLaneChange",
+      title=lambda: tr("Tap Blinker = Lane Change"),
+      description=lambda: tr("Tap the signal (3 flashes) to change lanes automatically, no nudge needed. " +
+                             "Lock the signal fully to stay in your lane and prepare for a turn; below the lane turn speed it plans " +
+                             "the turn that way. Only on cars that report the signal lever (ccNC Hyundai/Kia)."),
+    )
+
     items = [
+      self._tap_lane_change,
+      LineSeparatorSP(40),
       self._lane_change_timer,
       LineSeparatorSP(40),
       self._bsm_delay,
