@@ -453,6 +453,17 @@ struct BackupManagerSP @0xf98d843bfd7004a3 {
 
 struct CarStateSP @0xb86e6369214c01c8 {
   speedLimit @0 :Float32;
+  leftBlinkerLever @1 :BlinkerLever;
+  rightBlinkerLever @2 :BlinkerLever;
+
+  # rbpilot: how the driver used the turn signal lever, for cars that report the lever itself
+  enum BlinkerLever {
+    unknown @0;  # car doesn't report the lever
+    none @1;
+    pending @2;  # lever just moved, not classified yet
+    tap @3;      # one-touch lane change signal (lever sprang back)
+    hold @4;     # lever locked in the detent
+  }
 }
 
 struct LiveMapDataSP @0xf416ec09499d9d19 {
