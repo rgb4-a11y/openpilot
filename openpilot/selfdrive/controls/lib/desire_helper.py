@@ -1,5 +1,6 @@
 from openpilot.cereal import log, custom
 from openpilot.common.constants import CV
+from openpilot.common.params import Params
 from openpilot.common.realtime import DT_MDL
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeController, AutoLaneChangeMode
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_turn_desire import LaneTurnController
@@ -7,6 +8,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.lane_turn_desire import LaneTur
 LaneChangeState = log.LaneChangeState
 LaneChangeDirection = log.LaneChangeDirection
 TurnDirection = custom.ModelDataV2SP.TurnDirection
+BlinkerLever = custom.CarStateSP.BlinkerLever
 
 LANE_CHANGE_SPEED_MIN = 20 * CV.MPH_TO_MS
 LANE_CHANGE_TIME_MAX = 10.
@@ -30,29 +32,63 @@ class DesireHelper:
     self.lane_turn_direction = TurnDirection.none
     self.turn_frames = 0
     self.turn_repulse = 98
+    # rbpilot: tap = lane change, locked = turn (cars that report the signal lever)
+    self.params = Params()
+    self.tap_lane_change = self.params.get_bool("BlinkerTapLaneChange")
+    self.param_counter = 0
+    self.tap_used = False
 
   @staticmethod
   def get_lane_change_direction(CS):
     return LaneChangeDirection.left if CS.leftBlinker else LaneChangeDirection.right
 
-  def update(self, carstate, lateral_active, lane_change_prob, left_edge_detected=False, right_edge_detected=False):
+  def get_blinker_lever(self, carstate, carstate_sp):
+    """rbpilot: lever state for the signaled side, or None to use stock blinker behavior."""
+    if not self.tap_lane_change or carstate_sp is None or carstate.leftBlinker == carstate.rightBlinker:
+      return None
+    lever = carstate_sp.leftBlinkerLever if carstate.leftBlinker else carstate_sp.rightBlinkerLever
+    return None if lever == BlinkerLever.unknown else lever
+
+  def update(self, carstate, lateral_active, lane_change_prob, left_edge_detected=False, right_edge_detected=False, carstate_sp=None):
     self.alc.update_params()
     self.lane_turn_controller.update_params()
+    if self.param_counter % 50 == 0:
+      self.tap_lane_change = self.params.get_bool("BlinkerTapLaneChange")
+    self.param_counter += 1
     v_ego = carstate.vEgo
     one_blinker = carstate.leftBlinker != carstate.rightBlinker
     below_lane_change_speed = v_ego < LANE_CHANGE_SPEED_MIN
+
+    lever = self.get_blinker_lever(carstate, carstate_sp)
+    lever_aware = lever is not None
+    if lever == BlinkerLever.pending or not one_blinker:
+      self.tap_used = False  # a new lever movement: a second tap means a second lane change
 
     # Lane turn controller update
     self.lane_turn_controller.update_lane_turn(blindspot_left=carstate.leftBlindspot, blindspot_right=carstate.rightBlindspot,
                                                left_blinker=carstate.leftBlinker, right_blinker=carstate.rightBlinker, v_ego=v_ego)
     self.lane_turn_direction = self.lane_turn_controller.get_turn_direction()
+    if lever_aware:
+      # locked signal: plan the turn below the lane turn speed; a tap never means a turn
+      blindspot = carstate.leftBlindspot if carstate.leftBlinker else carstate.rightBlindspot
+      if lever == BlinkerLever.hold and v_ego < self.lane_turn_controller.lane_turn_value and not blindspot:
+        self.lane_turn_direction = TurnDirection.turnLeft if carstate.leftBlinker else TurnDirection.turnRight
+      else:
+        self.lane_turn_direction = TurnDirection.none
 
     if not lateral_active or self.lane_change_timer > LANE_CHANGE_TIME_MAX or self.alc.lane_change_set_timer == AutoLaneChangeMode.OFF:
       self.lane_change_state = LaneChangeState.off
       self.lane_change_direction = LaneChangeDirection.none
       self.lane_change_timer = 0.0
     else:
-      if self.lane_change_state == LaneChangeState.off and one_blinker and not self.prev_one_blinker and not below_lane_change_speed:
+      if lever_aware and self.lane_change_state == LaneChangeState.off:
+        # tap: start without needing a fresh blinker edge (the lamps may still be flashing from the last tap)
+        if lever in (BlinkerLever.pending, BlinkerLever.tap) and not self.tap_used and not below_lane_change_speed:
+          self.lane_change_state = LaneChangeState.preLaneChange
+          self.lane_change_timer = 0.0
+          self.lane_change_direction = self.get_lane_change_direction(carstate)
+
+      elif self.lane_change_state == LaneChangeState.off and one_blinker and not self.prev_one_blinker and not below_lane_change_speed:
         self.lane_change_state = LaneChangeState.preLaneChange
         self.lane_change_timer = 0.0
         # Initialize lane change direction to prevent UI alert flicker
@@ -74,10 +110,17 @@ class DesireHelper:
 
         self.alc.update_lane_change(blindspot_detected, edge_detected, carstate.brakePressed, torque_applied)
 
-        if not one_blinker or below_lane_change_speed:
+        if not one_blinker or below_lane_change_speed or (lever_aware and lever not in (BlinkerLever.pending, BlinkerLever.tap)):
+          # locked signal (or lever back to rest): stay in the lane
           self.lane_change_state = LaneChangeState.off
           self.lane_change_direction = LaneChangeDirection.none
           self.lane_change_timer = 0.0
+        elif lever_aware:
+          # wait while pending (~0.05-0.2 s); a tap changes lanes with no nudge. BSM and road edge still block it.
+          if lever == BlinkerLever.tap and not self.tap_used and not self.alc.lane_change_blocked and              (torque_applied or not self.alc.prev_brake_pressed):
+            self.lane_change_state = LaneChangeState.laneChangeStarting
+            self.lane_change_timer = 0.0
+            self.tap_used = True
         elif (torque_applied or self.alc.auto_lane_change_allowed) and not self.alc.lane_change_blocked:
           self.lane_change_state = LaneChangeState.laneChangeStarting
           self.lane_change_timer = 0.0
@@ -87,7 +130,7 @@ class DesireHelper:
 
         if lane_change_prob < 0.02 and self.lane_change_timer >= LANE_CHANGE_START_TIME:
           self.lane_change_timer = 0.0
-          if one_blinker:
+          if one_blinker and not (lever_aware and self.tap_used):
             self.lane_change_state = LaneChangeState.preLaneChange
             self.lane_change_direction = self.get_lane_change_direction(carstate)
           else:
