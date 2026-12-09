@@ -55,21 +55,23 @@ class VoiceSpeed:
 
   def update(self, v_cruise_kph: float, v_cruise_min: float, enabled: bool, own_set_speed: bool,
              buttons_active: bool) -> float | None:
+    """Called every card frame. Never raises: anything unexpected means no change."""
     self.frame += 1
     if self.frame % POLL_EVERY:
       return None
     try:
-      raw = self.mem.get(REQ_KEY)
+      req = self.mem.get(REQ_KEY)
+      if isinstance(req, (str, bytes)):
+        req = json.loads(req)
+      if not isinstance(req, dict):
+        return None
+      rid = req.get("id")
+      if rid is None or rid == self.last_id:
+        return None
+      self.last_id = rid
+      new_kph, reason = evaluate(req, time.monotonic(), enabled, own_set_speed, v_cruise_kph, v_cruise_min, buttons_active)
     except Exception:
       return None
-    if not raw:
-      return None
-    req = raw if isinstance(raw, dict) else json.loads(raw)
-    rid = req.get("id")
-    if rid is None or rid == self.last_id:
-      return None
-    self.last_id = rid
-    new_kph, reason = evaluate(req, time.monotonic(), enabled, own_set_speed, v_cruise_kph, v_cruise_min, buttons_active)
     try:
       self.mem.put(ACK_KEY, {"id": rid, "ok": new_kph is not None, "reason": reason, "kph": new_kph})
       self.mem.remove(REQ_KEY)

@@ -56,9 +56,12 @@ class VCruiseHelper(VCruiseHelperSP):
         # if stock cruise is completely disabled, then we can use our own set speed logic
         self._update_v_cruise_non_pcm(CS, _enabled, is_metric)
         self.update_speed_limit_assist_v_cruise_non_pcm()
-        # Kestrel voice set speed: every safety rule lives in voice_speed.evaluate
+        # Kestrel voice set speed: every safety rule lives in voice_speed.evaluate. Only openpilot
+        # longitudinal (not pcmCruise) counts as its own set speed: the not-pcmCruiseSpeed path drives
+        # the stock cruise by pressing its buttons (ICBM), which voice must never reach.
         buttons_active = bool(CS.buttonEvents) or any(t > 0 for t in self.button_timers.values())
-        voice_kph = self.voice_speed.update(self.v_cruise_kph, self.v_cruise_min, _enabled, True, buttons_active)
+        voice_kph = self.voice_speed.update(self.v_cruise_kph, self.v_cruise_min, _enabled, not self.CP.pcmCruise,
+                                            buttons_active)
         if voice_kph is not None:
           self.v_cruise_kph = voice_kph
         self.v_cruise_cluster_kph = self.v_cruise_kph
