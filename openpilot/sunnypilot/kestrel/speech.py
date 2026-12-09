@@ -39,6 +39,7 @@ def words_to_int(text: str) -> int | None:
 
 def normalize(text: str) -> str:
   text = text.lower()
+  text = re.sub(r"[‘’'`]", "", text)   # "don't" -> "dont", so it still reads as a no
   text = re.sub(r"[^\w\s-]", " ", text)
   return re.sub(r"\s+", " ", text).strip()
 
@@ -54,9 +55,10 @@ _UNIT = r"(?:\s*(?:miles?\s+(?:an|per)\s+hour|mph|kilometers?\s+(?:an|per)\s+hou
 
 _ABSOLUTE = [
   rf"\b(?:set|change|put|make)\s+{_SPEED_NOUN}\s+(?:to|at)\s+(?P<n>{_NUM}){_UNIT}\b",
-  rf"\b{_SPEED_NOUN}\s+(?:to\s+)?(?P<n>{_NUM}){_UNIT}\s*$",
+  # anchored at the start, so "set the fan speed to 3" stays a house command
+  rf"^{_SPEED_NOUN}\s+(?:to\s+)?(?P<n>{_NUM}){_UNIT}\s*$",
   rf"^(?:go|do|cruise\s+at)\s+(?P<n>{_NUM}){_UNIT}\s*$",
-  rf"\bset\s+(?:it\s+)?(?:to\s+)?(?P<n>{_NUM}){_UNIT}\s*$",
+  rf"^set\s+(?:it\s+)?(?:to\s+)?(?P<n>{_NUM}){_UNIT}\s*$",
 ]
 _RELATIVE = [
   (rf"\b(?:speed\s+up|go\s+faster|increase\s+{_SPEED_NOUN}|raise\s+{_SPEED_NOUN}|bump\s+(?:it\s+)?up)\s+(?:by\s+)?(?P<n>{_NUM}){_UNIT}\b", +1),
@@ -82,8 +84,10 @@ def parse_speed(text: str) -> SpeedCommand | None:
 
 
 _YES = {"yes", "yeah", "yep", "yup", "confirm", "confirmed", "correct", "affirmative", "sure",
-        "do it", "go ahead", "go for it", "that's right", "thats right", "right", "ok", "okay"}
-_NO = {"no", "nope", "cancel", "never mind", "nevermind", "stop", "don't", "dont", "negative", "wait"}
+        "do it", "go ahead", "go for it", "thats right", "right", "ok", "okay"}
+# Any of these anywhere means no. Unclear also means no, so this list errs wide.
+_NO = {"no", "nope", "not", "cancel", "never mind", "nevermind", "stop", "dont", "do not", "negative",
+       "wait", "hold on", "nah"}
 
 
 def parse_confirm(text: str) -> bool | None:

@@ -98,9 +98,15 @@ class HAClient:
     raise HAError("timeout")
 
   # --- the two halves of a turn ---------------------------------------------
-  def transcribe(self, audio: "queue.Queue[bytes | None]", max_seconds: float = 12.0) -> str:
+  def transcribe(self, audio: "queue.Queue[bytes | None]", max_seconds: float = 12.0,
+                 require_stt: str | None = None) -> str:
     """Stream PCM chunks from `audio` (None ends it) into the pipeline's STT. Returns the raw transcript,
-    still carrying any Speaker Gate tag."""
+    still carrying any Speaker Gate tag.
+
+    require_stt: the STT engine HA must report in this run's stt-start event (e.g. "stt.speaker_gate").
+    The car trusts untagged text as Rich only because Speaker Gate withholds everyone else; if the
+    pipeline's STT were ever changed to a plain engine, untagged text would no longer mean Rich. So a
+    run whose stt-start names any other engine, or that never says, raises instead of returning text."""
     pid = self.pipeline()["id"]
     ws = self._connect()
     try:
@@ -108,6 +114,7 @@ class HAClient:
                           "input": {"sample_rate": SAMPLE_RATE}, "pipeline": pid, "timeout": max_seconds + 10}))
       deadline = time.monotonic() + max_seconds + 15
       handler = None
+      engine = None
       sending = True
       audio_deadline = time.monotonic() + max_seconds
       events = self._events(ws, 1, deadline)
@@ -116,9 +123,13 @@ class HAClient:
           t = ev["type"]
           if t == "run-start":
             handler = ev["data"]["runner_data"]["stt_binary_handler_id"]
+          elif t == "stt-start":
+            engine = (ev.get("data") or {}).get("engine")
           elif t == "stt-vad-end":
             sending = False
           elif t == "stt-end":
+            if require_stt and engine != require_stt:
+              raise HAError(f"stt engine {engine!r} is not {require_stt!r}; refusing the transcript")
             return (ev["data"].get("stt_output") or {}).get("text", "")
           elif t == "run-end":
             return ""

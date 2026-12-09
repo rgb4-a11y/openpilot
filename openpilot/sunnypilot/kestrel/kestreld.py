@@ -11,7 +11,9 @@
 kestreld never touches the car. The only path to the car is a set-speed request that card's
 voice_speed.evaluate accepts or refuses. If HA is unreachable she plays an offline tone and stops.
 """
+import glob
 import io
+import os
 import platform
 import queue
 import threading
@@ -35,6 +37,7 @@ SAMPLE_RATE = 16000
 MAX_FOLLOW_UPS = 2
 CONFIRM_LISTEN_S = 5.0
 COMMAND_LISTEN_S = 10.0
+SPEAKER_GATE_STT = "stt.speaker_gate"   # the only STT whose untagged text means Rich
 
 
 def tone(freqs: list[tuple[float, float]], gain: float = 0.35) -> bytes:
@@ -104,8 +107,23 @@ class Kestrel:
     path = f"{SAY_DIR}/kestrel_say_{sid}.wav"
     with open(path, "wb") as f:
       f.write(wav)
-    self.mem.put("KestrelSay", {"id": sid, "path": path})
-    time.sleep(wav_seconds(wav) + 0.35)  # mic stays deaf to her own voice until she is done
+    try:
+      self.mem.put("KestrelSay", {"id": sid, "path": path})
+      time.sleep(wav_seconds(wav) + 0.35)  # mic stays deaf to her own voice until she is done
+    finally:
+      # soundd reads the whole file within 50 ms of the request, so it is done with it by now
+      try:
+        os.remove(path)
+      except OSError:
+        pass
+
+  @staticmethod
+  def clean_say_files() -> None:
+    for p in glob.glob(f"{SAY_DIR}/kestrel_say_*.wav"):
+      try:
+        os.remove(p)
+      except OSError:
+        pass
 
   def say(self, text: str) -> None:
     if not text:
@@ -125,7 +143,7 @@ class Kestrel:
       self.audio_q = q
     self.set_state("listening")
     try:
-      return self.ha.transcribe(q, max_seconds=seconds)
+      return self.ha.transcribe(q, max_seconds=seconds, require_stt=SPEAKER_GATE_STT if self.gate.enabled else None)
     finally:
       with self.lock:
         self.audio_q = None
@@ -143,7 +161,10 @@ class Kestrel:
         if not g.allowed or not g.text:
           return  # not Rich, or nothing said: complete silence, per his rule
 
-        cmd = speech.parse_speed(g.text) if self.speed_enabled else None
+        # Speed only from the first thing said after the wake word (so a follow-up like "set it to 70"
+        # about the thermostat stays a house command), and never with Speaker Gate switched off.
+        speed_ok = self.speed_enabled and self.gate.enabled and follow_ups == 0
+        cmd = speech.parse_speed(g.text) if speed_ok else None
         if cmd is not None:
           self.speed_turn(cmd)
           return
@@ -165,6 +186,7 @@ class Kestrel:
       self.need_wake_reset = True
 
   def speed_turn(self, cmd: speech.SpeedCommand) -> None:
+    self.is_metric = self.params.get_bool("IsMetric")  # can change between turns
     to_kph = 1.0 if self.is_metric else CV.MPH_TO_KPH
     if not self.engaged or self.v_cruise_kph >= 250:
       self.say("Cruise isn't engaged, so I can't set a speed.")
@@ -208,6 +230,7 @@ class Kestrel:
   # --- main loop -------------------------------------------------------------------
   def run(self) -> None:
     from openpilot.sunnypilot.kestrel.wakeword import WakeWord
+    self.clean_say_files()
     wake = WakeWord()
     cloudlog.info(f"kestreld up, wake word '{wake.name}'")
     audio_sock = messaging.sub_sock("rawAudioData", conflate=False)
