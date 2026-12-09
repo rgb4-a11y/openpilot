@@ -1,0 +1,178 @@
+"""Minimal Home Assistant client for Kestrel's car turns: the Assist pipeline over websocket, TTS over REST.
+
+The comma calls OUT to HA (it sits behind the phone's NAT), so it cannot be a Wyoming satellite.
+Instead it drives assist_pipeline/run directly, in two halves:
+  1. stt only:          car audio -> Kestrel pipeline STT (Speaker Gate lives here) -> transcript
+  2. intent only:       gated text -> Kestrel conversation agent -> reply text
+then tts_get_url asks for the reply as 16 kHz mono WAV in the pipeline's own voice.
+Splitting the run is what lets the car catch speed commands before Kestrel sees them.
+"""
+import json
+import queue
+import ssl
+import time
+from dataclasses import dataclass
+
+import requests
+import websocket
+
+SAMPLE_RATE = 16000
+
+
+class HAError(Exception):
+  pass
+
+
+@dataclass
+class IntentReply:
+  speech: str
+  conversation_id: str | None
+  continue_conversation: bool
+
+
+class HAClient:
+  def __init__(self, base_url: str, token: str, pipeline_id: str | None = None, timeout: float = 10.0):
+    self.base = base_url.rstrip("/")
+    self.token = token
+    self.pipeline_id = pipeline_id or None
+    self.timeout = timeout
+    self._pipeline: dict | None = None
+
+  # --- websocket plumbing ---------------------------------------------------
+  def _connect(self) -> "websocket.WebSocket":
+    url = self.base.replace("https://", "wss://").replace("http://", "ws://") + "/api/websocket"
+    ws = websocket.create_connection(url, timeout=self.timeout, sslopt={"cert_reqs": ssl.CERT_REQUIRED})
+    msg = json.loads(ws.recv())
+    if msg.get("type") != "auth_required":
+      ws.close()
+      raise HAError(f"unexpected hello: {msg.get('type')}")
+    ws.send(json.dumps({"type": "auth", "access_token": self.token}))
+    msg = json.loads(ws.recv())
+    if msg.get("type") != "auth_ok":
+      ws.close()
+      raise HAError("auth failed")
+    return ws
+
+  @staticmethod
+  def _call(ws, mid: int, payload: dict) -> dict:
+    ws.send(json.dumps({"id": mid, **payload}))
+    while True:
+      msg = json.loads(ws.recv())
+      if msg.get("id") == mid and msg.get("type") == "result":
+        if not msg.get("success"):
+          raise HAError(str(msg.get("error")))
+        return msg.get("result") or {}
+
+  def pipeline(self) -> dict:
+    """Kestrel pipeline config (cached): which pipeline, its TTS engine, voice and language."""
+    if self._pipeline is not None:
+      return self._pipeline
+    ws = self._connect()
+    try:
+      pid = self.pipeline_id
+      if not pid:
+        pid = self._call(ws, 1, {"type": "assist_pipeline/pipeline/list"}).get("preferred_pipeline")
+      self._pipeline = self._call(ws, 2, {"type": "assist_pipeline/pipeline/get", "pipeline_id": pid})
+    finally:
+      ws.close()
+    return self._pipeline
+
+  def _events(self, ws, mid: int, deadline: float):
+    while time.monotonic() < deadline:
+      ws.settimeout(0.05)  # short, so queued mic audio is forwarded every ~50 ms
+      try:
+        raw = ws.recv()
+      except websocket.WebSocketTimeoutException:
+        yield None
+        continue
+      msg = json.loads(raw)
+      if msg.get("id") != mid:
+        continue
+      if msg.get("type") == "result" and not msg.get("success"):
+        raise HAError(str(msg.get("error")))
+      if msg.get("type") == "event":
+        ev = msg["event"]
+        if ev.get("type") == "error":
+          raise HAError(f"{ev['data'].get('code')}: {ev['data'].get('message')}")
+        yield ev
+    raise HAError("timeout")
+
+  # --- the two halves of a turn ---------------------------------------------
+  def transcribe(self, audio: "queue.Queue[bytes | None]", max_seconds: float = 12.0) -> str:
+    """Stream PCM chunks from `audio` (None ends it) into the pipeline's STT. Returns the raw transcript,
+    still carrying any Speaker Gate tag."""
+    pid = self.pipeline()["id"]
+    ws = self._connect()
+    try:
+      ws.send(json.dumps({"id": 1, "type": "assist_pipeline/run", "start_stage": "stt", "end_stage": "stt",
+                          "input": {"sample_rate": SAMPLE_RATE}, "pipeline": pid, "timeout": max_seconds + 10}))
+      deadline = time.monotonic() + max_seconds + 15
+      handler = None
+      sending = True
+      audio_deadline = time.monotonic() + max_seconds
+      events = self._events(ws, 1, deadline)
+      for ev in events:
+        if ev is not None:
+          t = ev["type"]
+          if t == "run-start":
+            handler = ev["data"]["runner_data"]["stt_binary_handler_id"]
+          elif t == "stt-vad-end":
+            sending = False
+          elif t == "stt-end":
+            return (ev["data"].get("stt_output") or {}).get("text", "")
+          elif t == "run-end":
+            return ""
+        if handler is not None and sending:
+          # forward everything queued so far
+          while True:
+            try:
+              chunk = audio.get_nowait()
+            except queue.Empty:
+              break
+            if chunk is None or time.monotonic() > audio_deadline:
+              sending = False
+              break
+            ws.send_binary(bytes([handler]) + chunk)
+          if not sending:
+            ws.send_binary(bytes([handler]))  # end of audio
+      return ""
+    finally:
+      ws.close()
+
+  def converse(self, text: str, conversation_id: str | None) -> IntentReply:
+    pid = self.pipeline()["id"]
+    ws = self._connect()
+    try:
+      payload = {"type": "assist_pipeline/run", "start_stage": "intent", "end_stage": "intent",
+                 "input": {"text": text}, "pipeline": pid, "timeout": 60}
+      if conversation_id:
+        payload["conversation_id"] = conversation_id
+      ws.send(json.dumps({"id": 1, **payload}))
+      for ev in self._events(ws, 1, time.monotonic() + 65):
+        if ev is not None and ev["type"] == "intent-end":
+          out = ev["data"].get("intent_output") or {}
+          speech = (((out.get("response") or {}).get("speech") or {}).get("plain") or {}).get("speech", "")
+          return IntentReply(speech, out.get("conversation_id"), bool(out.get("continue_conversation")))
+        if ev is not None and ev["type"] == "run-end":
+          break
+      return IntentReply("", conversation_id, False)
+    finally:
+      ws.close()
+
+  def speak_wav(self, text: str) -> bytes:
+    """Reply audio in Kestrel's own pipeline voice, as 16 kHz mono 16-bit WAV."""
+    p = self.pipeline()
+    options = {"preferred_format": "wav", "preferred_sample_rate": SAMPLE_RATE,
+               "preferred_sample_channels": 1, "preferred_sample_bytes": 2}
+    if p.get("tts_voice"):
+      options["voice"] = p["tts_voice"]
+    headers = {"Authorization": f"Bearer {self.token}"}
+    r = requests.post(f"{self.base}/api/tts_get_url", headers=headers, timeout=self.timeout,
+                      json={"engine_id": p["tts_engine"], "message": text,
+                            "language": p.get("tts_language"), "options": options})
+    r.raise_for_status()
+    path = r.json().get("path") or r.json()["url"]
+    url = path if path.startswith("http") else self.base + path
+    a = requests.get(url, headers=headers, timeout=30)
+    a.raise_for_status()
+    return a.content
