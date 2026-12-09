@@ -173,6 +173,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"KestrelGatePattern", {PERSISTENT | BACKUP, STRING}},
     {"KestrelGateSpeakers", {PERSISTENT | BACKUP, STRING, "rich"}},
     {"KestrelSpeedEnabled", {PERSISTENT | BACKUP, BOOL, "1"}},
+    {"KestrelSkin", {PERSISTENT | BACKUP, BOOL, "1"}},
     {"KestrelSpeedRequest", {CLEAR_ON_MANAGER_START | CLEAR_ON_ONROAD_TRANSITION, JSON}},
     {"KestrelSpeedAck", {CLEAR_ON_MANAGER_START | CLEAR_ON_ONROAD_TRANSITION, JSON}},
     {"KestrelSay", {CLEAR_ON_MANAGER_START, JSON}},

@@ -13,6 +13,7 @@ from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.widgets import Widget
 from openpilot.common.filter_simple import FirstOrderFilter
+from openpilot.selfdrive.ui.sunnypilot.mici.onroad.kestrel_orb import engaged_color, kestrel_skin
 
 
 # Constants
@@ -24,6 +25,8 @@ SET_SPEED_PERSISTENCE = 2.5  # seconds
 WHEEL_SIZE = 52
 WHEEL_WHITE = rl.Color(255, 255, 255, 255)
 WHEEL_GREEN = rl.Color(0, 255, 64, 255)
+# Kestrel reskin: engaged is her rose instead of green (KestrelSkin)
+WHEEL_GREEN = engaged_color(WHEEL_GREEN, kestrel_skin())
 WHEEL_ORANGE = rl.Color(255, 115, 0, 255)
 
 
