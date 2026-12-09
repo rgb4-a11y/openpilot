@@ -2,7 +2,7 @@
 """kestreld: Kestrel in the car.
 
   mic (micd's rawAudioData) -> "Hey Kestrel" on device -> earcon
-    -> Kestrel pipeline STT on Home Assistant (Speaker Gate tags the speaker)
+    -> Kestrel pipeline STT on Home Assistant (Speaker Gate withholds anyone but Rich)
     -> gate check here (fails closed: not Rich = silence)
     -> speed command?  yes: confirm by voice, then ASK card via KestrelSpeedRequest
                        no:  Kestrel's conversation agent (lights, questions, anything)
@@ -86,7 +86,7 @@ class Kestrel:
   def reload(self) -> None:
     p = self.params
     self.ha = HAClient(p.get("KestrelHAUrl", return_default=True) or "", p.get("KestrelHAToken") or "",
-                       p.get("KestrelPipelineId") or None)
+                       p.get("KestrelPipelineId", return_default=True) or None)
     self.gate = SpeakerGate(p.get("KestrelGatePattern") or None, p.get("KestrelGateSpeakers", return_default=True),
                             enabled=bool(p.get("KestrelGateEnabled", return_default=True)))
     self.speed_enabled = bool(p.get("KestrelSpeedEnabled", return_default=True))

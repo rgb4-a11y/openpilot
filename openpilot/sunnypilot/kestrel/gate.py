@@ -1,17 +1,19 @@
 """Speaker Gate check on the comma side.
 
-Speaker Gate (on the HA box) tags each transcript with who spoke. Kestrel's own integration drops
-voice turns not tagged as Rich, but the car runs STT and the rest of the turn separately (so it can
-catch speed commands first), and the second half goes in as text. So the comma must enforce the gate
-itself. It fails CLOSED: no recognizable tag means nobody is talking to her.
+Speaker Gate is the Kestrel pipeline's STT (stt.speaker_gate on skynet). Its contract, read from live
+pipeline runs on 2026-12-08:
+  - Rich:      the plain transcript, untouched ("Are you online yet?")
+  - anyone else: the words are WITHHELD and replaced by a marker only, e.g. "⟪speaker:unknown:0.44⟫"
+So the gate has already failed closed before the text reaches the car: an unknown voice's words never
+arrive. The car still refuses any marker whose speaker is not allowed, and refuses empty text.
 
-The tag format is configurable (KestrelGatePattern) because it lives in Speaker Gate's code; the
-pattern needs a named group "who". KestrelGateSpeakers is a comma list of allowed speakers.
+The car splits a turn (STT here, then text to Kestrel) so it can catch speed commands; this check is
+what keeps the second half from bypassing the gate.
 """
 import re
 from dataclasses import dataclass
 
-DEFAULT_PATTERN = r"^\s*\[\[?\s*speaker\s*[:=]\s*(?P<who>[\w .-]+?)\s*\]?\]\s*"
+DEFAULT_PATTERN = r"⟪\s*speaker\s*:\s*(?P<who>[^:⟫]+?)\s*(?::\s*[\d.]+)?\s*⟫"
 DEFAULT_SPEAKERS = "rich"
 
 
@@ -19,7 +21,7 @@ DEFAULT_SPEAKERS = "rich"
 class GateResult:
   allowed: bool
   speaker: str | None
-  text: str           # transcript with the tag removed
+  text: str           # transcript with any marker removed
 
 
 class SpeakerGate:
@@ -29,12 +31,12 @@ class SpeakerGate:
     self.speakers = {s.strip().lower() for s in (speakers or DEFAULT_SPEAKERS).split(",") if s.strip()}
 
   def check(self, transcript: str) -> GateResult:
-    transcript = transcript or ""
+    transcript = (transcript or "").strip()
     m = self.pattern.search(transcript)
     if not m:
-      # Disabled gate passes untagged speech; enabled gate refuses it.
-      return GateResult(not self.enabled, None, transcript.strip())
+      # Speaker Gate passes Rich's words through untagged; anything else never reaches here as words.
+      return GateResult(bool(transcript), "rich" if self.enabled else None, transcript)
     who = m.group("who").strip().lower()
     text = (transcript[:m.start()] + transcript[m.end():]).strip()
-    allowed = (not self.enabled) or who in self.speakers
+    allowed = bool(text) and ((not self.enabled) or who in self.speakers)
     return GateResult(allowed, who, text)

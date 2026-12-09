@@ -168,7 +168,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"KestrelEnabled", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"KestrelHAUrl", {PERSISTENT | BACKUP, STRING, "https://skynet.tssnc.net:8123"}},
     {"KestrelHAToken", {PERSISTENT | DONT_LOG, STRING}},
-    {"KestrelPipelineId", {PERSISTENT | BACKUP, STRING}},
+    {"KestrelPipelineId", {PERSISTENT | BACKUP, STRING, "01m0bpdn1ydgwnejcyxywxqwmv"}},
     {"KestrelGateEnabled", {PERSISTENT | BACKUP, BOOL, "1"}},
     {"KestrelGatePattern", {PERSISTENT | BACKUP, STRING}},
     {"KestrelGateSpeakers", {PERSISTENT | BACKUP, STRING, "rich"}},
