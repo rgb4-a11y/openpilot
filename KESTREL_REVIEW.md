@@ -1,0 +1,157 @@
+# Kestrel in the car: review brief
+
+Branch `kestrel` on `rgb4-a11y/openpilot`, built on `master-hkg-torque` (commit 22699bc).
+Three commits: 8425abc (feature), f51abdd (wake word model), 4810024 (Speaker Gate format fix).
+
+**What to do:** review this branch hard before it goes in the car. Find bugs, safety holes and
+anything that would break on a comma four. Fix what is clearly wrong, test it, and list anything
+that needs Rich's call. It has **never run on the device**. Everything below marked UNVERIFIED is a
+guess until it does.
+
+## What it does
+
+Rich says "Hey Kestrel" in his 2024 Sonata N Line. The comma wakes on the device, streams his request to
+Kestrel, his house assistant on Home Assistant (skynet), and plays her reply through the comma
+speaker. She can do anything she does in the house (lights and so on). She can also change cruise
+**set speed** by voice, after a spoken "yes".
+
+```
+micd rawAudioData (16 kHz int16)
+  -> kestreld: microWakeWord "Hey Kestrel" (on device, vendored)
+  -> HA websocket assist_pipeline/run, stt only, Kestrel pipeline (stt.speaker_gate)
+  -> gate.py check on the comma
+  -> speech.parse_speed?
+       yes: "Set 62?" -> listen -> gate -> parse_confirm -> memory param KestrelSpeedRequest
+            -> card (VCruiseHelper) -> voice_speed.evaluate() accepts/refuses -> KestrelSpeedAck
+       no:  assist_pipeline/run intent only (text) -> reply text
+  -> POST /api/tts_get_url (wav 16k mono) -> /dev/shm wav -> KestrelSay -> soundd mixes it in
+```
+
+The turn is split into STT, then text, so the car can catch speed commands before Kestrel sees them.
+Because of that split, **the comma has to enforce Speaker Gate itself**. Otherwise the text half would
+bypass it.
+
+## Hard requirements: verify each one
+
+1. **The car can only be reached through set speed.** kestreld must never touch steering, braking,
+   lane changes or anything other than `v_cruise_kph`. Grep for anything else.
+2. **Every rule that decides whether speed changes lives in `voice_speed.evaluate`, in card.**
+   Rules: openpilot longitudinal on its own set speed (non-PCM branch only), engaged, request under
+   3 s old and used once, target within [v_cruise_min, 85 mph], at most ±20 mph from the current set
+   speed, and refused on any frame where a cruise button is active. kestreld's own pre-checks are
+   only there for friendly speech. They are not the safety layer.
+3. **Speaker Gate fails closed.** Only Rich may command her. Anyone else gets total silence, and that
+   includes the "yes" that confirms a speed change. The real Speaker Gate contract was read from live
+   pipeline runs on 2026-12-08: Rich's words come through as **plain text**. Anyone else's words are
+   **withheld** and replaced by a marker only, e.g. `⟪speaker:unknown:0.44⟫`. gate.py refuses any
+   marker for a speaker not on the allow list, and refuses empty text. Check this against Speaker
+   Gate's real source on the HA box if you can reach it. If Speaker Gate ever passes untagged text for
+   a non-Rich voice, the car is open. **This is the most important thing to confirm.**
+4. **The pipeline is pinned** to Kestrel's id `01m0bpdn1ydgwnejcyxywxqwmv` (KestrelPipelineId
+   default), so changing HA's preferred pipeline cannot route the car around stt.speaker_gate.
+5. **Safety alerts always win the speaker.** Kestrel is ducked to 0.25 while an alert plays, and never
+   replaces one.
+6. **Off by default.** KestrelEnabled defaults to 0, and the process only runs onroad, in a car, with
+   it on.
+7. **Never crash card or soundd.** All Kestrel code in those processes must be exception-safe and
+   cheap.
+
+## Files
+
+| File | What it is |
+|---|---|
+| `openpilot/sunnypilot/kestrel/kestreld.py` | Main process: wake loop, turn thread, speed confirm flow, earcons |
+| `openpilot/sunnypilot/kestrel/ha_client.py` | HA websocket pipeline client + TTS over REST |
+| `openpilot/sunnypilot/kestrel/gate.py` | Speaker Gate check (fail closed) |
+| `openpilot/sunnypilot/kestrel/speech.py` | Pure parsing: speed commands, yes/no, number words |
+| `openpilot/sunnypilot/kestrel/voice_speed.py` | Card-side speed fence (`evaluate`) + `VoiceSpeed` poller |
+| `openpilot/sunnypilot/kestrel/voice_channel.py` | soundd mixer channel for her voice |
+| `openpilot/sunnypilot/kestrel/wakeword.py` | microWakeWord wrapper, loads vendored libs by `platform.machine()` |
+| `openpilot/sunnypilot/kestrel/models/hey_kestrel.*` | The house's own Hey Kestrel model (cutoff 0.9, window 5) |
+| `openpilot/sunnypilot/kestrel/tests/test_kestrel.py` | 46 unit tests (parsing, gate, fence) |
+| `openpilot/third_party/kestrel_ww/aarch64/` | Vendored pymicro-wakeword 2.5.0 + pymicro-features 2.0.2 (`.so` force-added) |
+| `openpilot/selfdrive/car/cruise.py` | Hook: VoiceSpeed after `_update_v_cruise_non_pcm` |
+| `openpilot/selfdrive/ui/soundd.py` | Hook: mixes VoiceChannel into the output callback |
+| `openpilot/common/params_keys.h` | 12 new Kestrel keys |
+| `openpilot/system/manager/process_config.py` | `kestreld` process, gated by `kestrel()` |
+
+## Specific things I am unsure of: check these
+
+**card / cruise.py**
+- `VoiceSpeed.update` reads `/dev/shm/params` at 10 Hz inside card's 100 Hz loop. Is that cheap
+  enough, and is `Params("/dev/shm/params")` the right way to get memory params on this sunnypilot
+  version?
+- `buttons_active` uses `CS.buttonEvents` + `button_timers`. Is that the right "driver is touching
+  cruise" signal for HKG CAN-FD?
+- The voice value is set after `update_speed_limit_assist_v_cruise_non_pcm()`. Can speed limit assist
+  or the next frame immediately override it? Does rounding to 0.1 kph display correctly as whole mph
+  (IMPERIAL_INCREMENT)?
+- The hook is only in the non-PCM branch. Confirm that is exactly "openpilot longitudinal with its own
+  set speed" for this car.
+
+**soundd**
+- `VoiceChannel.mix` runs in the sounddevice callback thread, while `poll` runs in the main loop.
+  Check for races on `self.audio`/`self.pos`.
+- `alert + voice` is clipped to [-1, 1]. Check that the output volume scaling and `current_volume`
+  still behave.
+- Does mixing a second source break the SPL/volume logic?
+
+**kestreld**
+- It runs one worker thread per turn, with the main thread draining rawAudioData. Check the lock
+  around `audio_q` and the `need_wake_reset` handoff.
+- `play()` sleeps for the WAV's duration so the mic stays deaf to her own voice. Can her voice still
+  false-wake her, or leak into the confirm STT?
+- In `ha_client.transcribe`: the end-of-audio frame, the 12 s cap, and behaviour if `run-start` never
+  arrives. Does the 0.05 s recv timeout busy-loop too much?
+- Errors: every failure should play the offline tone and return to idle. Check that nothing can
+  leave the state stuck.
+- /dev/shm WAV files are never deleted. Add cleanup.
+- `IsMetric` is read once at startup.
+
+**Home Assistant side (UNVERIFIED against real HA)**
+- `assist_pipeline/run` with `start_stage: stt, end_stage: stt`, binary frames prefixed with the
+  handler id, then an empty frame to end. Shapes were copied from HA's protocol and tested only
+  against a fake server.
+- `tts_get_url` with `options.preferred_format: wav` + `preferred_sample_rate: 16000`. Does this HA
+  version convert? The Kestrel pipeline's TTS shows as `tts.kokoro` with voice
+  `en-US-Ava:DragonHDLatestNeural`. Confirm passing that voice through is right.
+- The text half runs as the HA user who owns `KestrelHAToken`. glados_conversation only lets Rich's
+  and Kestrel's own HA accounts instruct her by text, so the token must be Rich's.
+- Speaker Gate enrollment is per mic. The comma's mic may score Rich below threshold, so expect silence
+  until it is enrolled.
+
+**Device (UNVERIFIED)**
+- The vendored wake word libs need glibc ≥ 2.34 and Python 3.12 on AGNOS. They have never been loaded.
+  The safety checker in my session blocked loading the downloaded `.so` files even on x86, so the
+  first test of the wake word is on the comma.
+- CPU cost of microWakeWord on the comma, alongside modeld.
+- Does the comma install from `installer.comma.ai/rgb4-a11y/kestrel` include the force-added `.so`
+  files?
+
+## What was tested
+
+- `pytest openpilot/sunnypilot/kestrel/tests` passes 46 tests: speed parsing (and non-speed phrases
+  like "turn the speed of the fan to 3"), yes/no, the gate using the real Speaker Gate shapes, and
+  every fence rule.
+- End-to-end, `kestreld.Kestrel.turn()` was run against a fake HA (aiohttp, real message shapes) with
+  the real `evaluate()` acting as card. Results: lights request goes through; unknown speaker gets
+  silence; empty audio gets silence; speed yes sets 62; speed no leaves it; a stranger's "yes" leaves
+  it; 90 mph is refused; disengaged is refused; HA offline plays the tone and returns to idle. This
+  harness is not in the repo. Rebuild it if useful.
+- Not tested: anything on the device, real HA, the wake word, or audio playback.
+
+## Setup once the code is right
+
+1. Create a long-lived access token for Rich's HA account.
+2. On the comma: write it to `KestrelHAToken` and set `KestrelEnabled` to 1.
+3. Install with `installer.comma.ai/rgb4-a11y/kestrel`.
+4. First drive checks: wake word recall with road noise, Speaker Gate score from the comma mic,
+   latency over the phone hotspot, and one confirmed speed change at low risk.
+
+## Out of scope for v1, do not add
+
+- Voice lane changes. Rich wants these eventually, once trust is built, and they must fire the real
+  blinker.
+- Bluelink actions.
+- Anything on a Chestnut.
+- The Kestrel screen reskin (warm amber/rose, an animated round shape). That's next, separately.
