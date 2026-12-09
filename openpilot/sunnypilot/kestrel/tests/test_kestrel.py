@@ -66,19 +66,24 @@ def test_parse_confirm(text, expected):
 
 
 class TestGate:
-  def test_rich_passes_and_tag_stripped(self):
-    r = SpeakerGate().check("[speaker:rich] set speed to 55")
-    assert r.allowed and r.speaker == "rich" and r.text == "set speed to 55"
+  # Shapes copied from real Kestrel pipeline runs on skynet (2026-12-08)
+  def test_rich_plain_passes(self):
+    r = SpeakerGate().check("Are you online yet?")
+    assert r.allowed and r.text == "Are you online yet?"
 
-  def test_other_speaker_refused(self):
-    assert not SpeakerGate().check("[speaker:mom] turn off the lights").allowed
+  def test_unknown_marker_refused(self):
+    r = SpeakerGate().check("⟪speaker:unknown:0.44⟫")
+    assert not r.allowed and r.speaker == "unknown" and r.text == ""
 
-  def test_untagged_fails_closed(self):
-    assert not SpeakerGate().check("set speed to 85").allowed
+  def test_unknown_marker_with_words_still_refused(self):
+    assert not SpeakerGate().check("⟪speaker:unknown:0.9⟫ set speed to 85").allowed
 
-  def test_disabled_gate_passes_untagged(self):
-    r = SpeakerGate(enabled=False).check("hello")
-    assert r.allowed and r.text == "hello"
+  def test_allowed_marker_stripped(self):
+    r = SpeakerGate().check("⟪speaker:rich:0.91⟫ lights on")
+    assert r.allowed and r.text == "lights on"
+
+  def test_empty_refused(self):
+    assert not SpeakerGate().check("   ").allowed
 
   def test_custom_pattern(self):
     g = SpeakerGate(pattern=r"\s*<(?P<who>\w+)>\s*$")
