@@ -13,6 +13,7 @@ from openpilot.selfdrive.ui.mici.onroad.model_renderer import ModelRenderer
 from openpilot.selfdrive.ui.mici.onroad.navigation import NavigationPanel, PANEL_WIDTH
 from openpilot.selfdrive.ui.mici.onroad.confidence_ball import ConfidenceBall
 from openpilot.selfdrive.ui.mici.onroad.cameraview import CameraView
+from openpilot.selfdrive.ui.sunnypilot.mici.onroad.kestrel_orb import KestrelOrbOverlay, kestrel_skin, kestrel_voice
 from openpilot.system.ui.lib.application import FontWeight, gui_app, MousePos, MouseEvent, TextAlignment, TextAlignmentVertical
 from openpilot.system.ui.widgets.label import UnifiedLabel
 from openpilot.system.ui.widgets import Widget
@@ -181,6 +182,7 @@ class AugmentedRoadView(CameraView):
     self._alert_renderer = AlertRenderer()
     self._driver_state_renderer = DriverStateRenderer()
     self._confidence_ball = ConfidenceBall()
+    self._kestrel = KestrelOrbOverlay(kestrel_skin(), kestrel_voice())
     self._offroad_label = UnifiedLabel("start the car to\nuse sunnypilot", 54, FontWeight.DISPLAY,
                                        text_color=rl.Color(255, 255, 255, int(255 * 0.9)),
                                        alignment=TextAlignment.CENTER,
@@ -201,7 +203,8 @@ class AugmentedRoadView(CameraView):
     elif ui_state.ignition and not ui_state.started:
       self._offroad_label.set_text("openpilot can't start\ncheck alerts")
     else:
-      self._offroad_label.set_text("start the car to\nuse sunnypilot")
+      self._offroad_label.set_text("start the car,\nKestrel's ready" if self._kestrel.skin and self._kestrel.voice
+                                   else "start the car to\nuse sunnypilot")
 
   def _handle_mouse_release(self, mouse_pos: MousePos):
     # Don't trigger click callback if bookmark was triggered
@@ -212,7 +215,13 @@ class AugmentedRoadView(CameraView):
     # Draw text if not onroad
     if not ui_state.started:
       rl.draw_rectangle_rec(self.rect, rl.BLACK)
-      self._offroad_label.render(self._rect)
+      area = self._rect
+      if self._kestrel.skin:
+        # Kestrel's orb rests on the right; the text keeps the rest
+        orb_r = min(area.height * 0.24, area.width * 0.14)
+        self._kestrel.render_offroad(area.x + area.width - orb_r * 2.1, area.y + area.height * 0.55, orb_r)
+        area = rl.Rectangle(area.x, area.y, area.width - orb_r * 3.6, area.height)
+      self._offroad_label.render(area)
       return
 
     self._switch_stream_if_needed(ui_state.sm)
@@ -263,6 +272,9 @@ class AugmentedRoadView(CameraView):
                                                alert_to_render.visual_alert == car.CarControl.HUDControl.VisualAlert.steerRequired)
     self._alert_renderer.render(self._content_rect)
     self._hud_renderer.render(self._content_rect)
+
+    # Kestrel's orb, top center, only while she is listening, thinking or speaking. Alerts always win.
+    self._kestrel.render_onroad(self._content_rect, hidden=alert_to_render is not None)
 
     # Draw fake rounded border
     rl.draw_rectangle_rounded_lines_ex(self._content_rect, 0.2 * 1.02, 10, 50, rl.BLACK)

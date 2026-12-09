@@ -15,6 +15,7 @@ from openpilot.system.ui.lib.shader_polygon import draw_polygon, Gradient
 from openpilot.system.ui.widgets import Widget
 
 from openpilot.selfdrive.ui.sunnypilot.mici.onroad.model_renderer import LANE_LINE_COLORS_SP, ModelRendererSP
+from openpilot.selfdrive.ui.sunnypilot.mici.onroad.kestrel_orb import engaged_color, kestrel_skin
 
 CLIP_MARGIN = 500
 MIN_DRAW_DISTANCE = 10.0
@@ -35,6 +36,10 @@ LANE_LINE_COLORS = {
   UIStatus.ENGAGED: rl.Color(0, 255, 64, 255),
   **LANE_LINE_COLORS_SP,
 }
+# Kestrel reskin: engaged lane lines are her rose instead of green (KestrelSkin)
+if kestrel_skin():
+  LANE_LINE_COLORS = {**LANE_LINE_COLORS, **{s: engaged_color(LANE_LINE_COLORS[s], True)
+                                             for s in (UIStatus.ENGAGED, UIStatus.LAT_ONLY, UIStatus.LONG_ONLY) if s in LANE_LINE_COLORS}}
 
 
 @dataclass
