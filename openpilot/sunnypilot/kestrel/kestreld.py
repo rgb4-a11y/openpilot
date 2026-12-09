@@ -128,9 +128,10 @@ class Kestrel:
   def say(self, text: str) -> None:
     if not text:
       return
-    self.set_state("speaking")
     try:
-      self.play(self.ha.speak_wav(text))
+      wav = self.ha.speak_wav(text)  # still "thinking" on screen while her voice is fetched
+      self.set_state("speaking")
+      self.play(wav)
     except Exception as e:
       cloudlog.warning(f"kestrel tts failed: {e}")
       self.play(EARCON_OFFLINE)

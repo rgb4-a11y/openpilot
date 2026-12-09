@@ -12,6 +12,7 @@ from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.lib.polygon import Gradient, draw_polygon
 
 from openpilot.selfdrive.ui.sunnypilot.mici.onroad.model_renderer import LANE_LINE_COLORS_SP, ModelRendererSP
+from openpilot.selfdrive.ui.sunnypilot.mici.onroad.kestrel_orb import engaged_color, kestrel_skin
 
 LEAD_BAR_LENGTH = 10.0  # px
 LEAD_BAR_WIDTH = 1.8  # m
@@ -28,6 +29,10 @@ LANE_LINE_COLORS = {
   UIStatus.ENGAGED: rl.Color(0, 255, 64, 255),
   **LANE_LINE_COLORS_SP,
 }
+# Kestrel reskin: engaged lane lines are her rose instead of green (KestrelSkin)
+if kestrel_skin():
+  LANE_LINE_COLORS = {**LANE_LINE_COLORS, **{s: engaged_color(LANE_LINE_COLORS[s], True)
+                                             for s in (UIStatus.ENGAGED, UIStatus.LAT_ONLY, UIStatus.LONG_ONLY) if s in LANE_LINE_COLORS}}
 
 
 def _faded(gradient: Gradient, alpha: float) -> Gradient:
