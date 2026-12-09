@@ -88,7 +88,7 @@ class Soundd(QuietMode):
     self.pending_stop = False
 
     self.spl_filter_weighted = FirstOrderFilter(0, 2.5, FILTER_DT, initialized=False)
-    self.kestrel = VoiceChannel()
+    self.kestrel = VoiceChannel(SAMPLE_RATE)
 
   def load_sounds(self):
     self.loaded_sounds: dict[int, np.ndarray] = {}
@@ -199,7 +199,8 @@ class Soundd(QuietMode):
         # freeze volume during alerts to avoid mic feedback increasing volume
         if sm.updated['soundPressure']:
           self.spl_filter_weighted.update(sm["soundPressure"].soundPressureWeightedDb)
-          if self.current_alert == AudibleAlert.none:
+          # also frozen while Kestrel speaks, so her own voice does not raise the alert volume
+          if self.current_alert == AudibleAlert.none and not self.kestrel.active:
             self.current_volume = self.calculate_volume(float(self.spl_filter_weighted.x))
 
         self.get_audible_alert(sm)

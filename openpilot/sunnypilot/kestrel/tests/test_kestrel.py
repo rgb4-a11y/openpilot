@@ -128,3 +128,159 @@ class TestFence:
 
   def test_garbage(self):
     assert evaluate({"id": "x"}, 100.1, **BASE)[1] == "bad_request"
+
+
+# --- review fixes, 2026-12-09 ---------------------------------------------------
+
+@pytest.mark.parametrize("text", [
+  "Don't do it.", "Don\u2019t do it", "do not do it", "not yet", "no, don't", "hold on", "nah",
+])
+def test_confirm_negations_are_no(text):
+  assert parse_confirm(text) is False
+
+
+@pytest.mark.parametrize("text", ["That's right.", "Yes, do it", "OK."])
+def test_confirm_apostrophe_yes(text):
+  assert parse_confirm(text) is True
+
+
+@pytest.mark.parametrize("text", [
+  "set the bedroom fan speed to 3",
+  "fan speed 3",
+  "turn the bedroom fan speed to 2",
+  "the thermostat set to 70",
+])
+def test_house_speed_phrases_not_car(text):
+  assert parse_speed(text) is None
+
+
+@pytest.mark.parametrize("text,expected", [
+  ("set speed 62", SpeedCommand(62, False)),
+  ("Kestrel, set it to 70", SpeedCommand(70, False)),
+  ("can you set it to 70", SpeedCommand(70, False)),
+])
+def test_anchored_speed_still_parses(text, expected):
+  assert parse_speed(text) == expected
+
+
+class TestVoiceChannel:
+  def _wav(self, tmp_path, rate, n):
+    import wave
+    import numpy as np
+    p = tmp_path / "v.wav"
+    with wave.open(str(p), "wb") as w:
+      w.setnchannels(1)
+      w.setsampwidth(2)
+      w.setframerate(rate)
+      w.writeframes((np.ones(n) * 16384).astype(np.int16).tobytes())
+    return str(p)
+
+  def test_resampled_to_stream_rate(self, tmp_path):
+    from openpilot.sunnypilot.kestrel.voice_channel import load_wav_mono
+    a = load_wav_mono(self._wav(tmp_path, 16000, 16000), 48000)
+    assert len(a) == 48000   # one second stays one second at soundd's 48 kHz
+
+  def test_mix_and_duck(self, tmp_path):
+    from openpilot.sunnypilot.kestrel import voice_channel as vc
+    ch = vc.VoiceChannel.__new__(vc.VoiceChannel)
+    import threading
+    ch.lock, ch.pos, ch.last_id, ch.out_rate = threading.Lock(), 0, None, 48000
+    ch.audio = vc.load_wav_mono(self._wav(tmp_path, 48000, 100), 48000)
+    out = ch.mix(60, alert_active=True)
+    assert abs(out[0] - 0.5 * vc.DUCK_GAIN) < 1e-3
+    out = ch.mix(60, alert_active=False)
+    assert abs(out[0] - 0.5 * vc.KESTREL_GAIN) < 1e-3 and out[40] == 0 and not ch.active
+
+  def test_poll_never_raises(self):
+    from openpilot.sunnypilot.kestrel import voice_channel as vc
+    import threading
+
+    class Mem:
+      def __init__(self, v): self.v = v
+      def get(self, k): return self.v
+    for bad in ["junk", ["x"], {"id": 1, "path": "/nope.wav"}, {"id": 2, "path": None}]:
+      ch = vc.VoiceChannel.__new__(vc.VoiceChannel)
+      ch.lock, ch.pos, ch.last_id, ch.out_rate, ch.audio = threading.Lock(), 0, None, 48000, None
+      ch.mem = Mem(bad)
+      ch.poll()
+      assert ch.audio is None
+
+
+class TestVoiceSpeedUpdate:
+  class Mem:
+    def __init__(self, v):
+      self.v, self.acks = v, []
+    def get(self, k):
+      if isinstance(self.v, Exception):
+        raise self.v
+      return self.v
+    def put(self, k, v): self.acks.append(v)
+    def remove(self, k): self.v = None
+
+  def _vs(self, val):
+    from openpilot.sunnypilot.kestrel.voice_speed import VoiceSpeed, POLL_EVERY
+    vs = VoiceSpeed.__new__(VoiceSpeed)
+    vs.mem, vs.frame, vs.last_id = self.Mem(val), POLL_EVERY - 1, None
+    return vs
+
+  @pytest.mark.parametrize("val", ["{not json", ["a"], 5, RuntimeError("io"), {"id": "x", "kph": "fast", "t": 0}])
+  def test_garbage_never_raises(self, val):
+    assert self._vs(val).update(55 * MPH, 20 * MPH, True, True, False) is None
+
+  def test_ok_once(self):
+    import time
+    vs = self._vs({"id": "a", "kph": 60 * MPH, "t": time.monotonic()})
+    assert vs.update(55 * MPH, 20 * MPH, True, True, False) == round(60 * MPH, 1)
+    assert vs.mem.acks[-1]["ok"] and vs.mem.v is None
+
+
+class FakeWS:
+  """Plays back HA websocket messages for HAClient.transcribe."""
+  def __init__(self, events):
+    import json
+    self.msgs = [json.dumps({"id": 1, "type": "event", "event": e}) for e in events]
+    self.sent = []
+  def settimeout(self, t): pass
+  def recv(self):
+    import websocket
+    if not self.msgs:
+      raise websocket.WebSocketTimeoutException()
+    return self.msgs.pop(0)
+  def send(self, s): self.sent.append(s)
+  def send_binary(self, b): self.sent.append(b)
+  def close(self): pass
+
+
+class TestTranscribeSttCheck:
+  def _client(self, events):
+    pytest.importorskip("websocket")
+    from openpilot.sunnypilot.kestrel.ha_client import HAClient
+    c = HAClient("https://ha.invalid", "t", "pid")
+    c._pipeline = {"id": "pid"}
+    c._connect = lambda: FakeWS(events)
+    return c
+
+  RUN_START = {"type": "run-start", "data": {"runner_data": {"stt_binary_handler_id": 1}}}
+  STT_END = {"type": "stt-end", "data": {"stt_output": {"text": "set speed to 62"}}}
+
+  def _run(self, events, require):
+    import queue
+    q = queue.Queue()
+    q.put(b"\x00\x00" * 160)
+    q.put(None)
+    return self._client(events).transcribe(q, max_seconds=1, require_stt=require)
+
+  def test_speaker_gate_passes(self):
+    ev = [self.RUN_START, {"type": "stt-start", "data": {"engine": "stt.speaker_gate"}}, self.STT_END]
+    assert self._run(ev, "stt.speaker_gate") == "set speed to 62"
+
+  def test_other_stt_refused(self):
+    from openpilot.sunnypilot.kestrel.ha_client import HAError
+    ev = [self.RUN_START, {"type": "stt-start", "data": {"engine": "stt.faster_whisper_2"}}, self.STT_END]
+    with pytest.raises(HAError):
+      self._run(ev, "stt.speaker_gate")
+
+  def test_missing_stt_start_refused(self):
+    from openpilot.sunnypilot.kestrel.ha_client import HAError
+    with pytest.raises(HAError):
+      self._run([self.RUN_START, self.STT_END], "stt.speaker_gate")
