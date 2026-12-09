@@ -4,6 +4,7 @@ import numpy as np
 from opendbc.car.structs import car
 from openpilot.common.constants import CV
 from openpilot.sunnypilot.selfdrive.car.cruise_ext import VCruiseHelperSP
+from openpilot.sunnypilot.kestrel.voice_speed import VoiceSpeed
 
 
 # WARNING: this value was determined based on the model's training distribution,
@@ -37,6 +38,7 @@ class VCruiseHelper(VCruiseHelperSP):
     self.v_cruise_kph_last = 0
     self.button_timers = {ButtonType.decelCruise: 0, ButtonType.accelCruise: 0}
     self.button_change_states = {btn: {"standstill": False, "enabled": False} for btn in self.button_timers}
+    self.voice_speed = VoiceSpeed()
 
   @property
   def v_cruise_initialized(self):
@@ -54,6 +56,11 @@ class VCruiseHelper(VCruiseHelperSP):
         # if stock cruise is completely disabled, then we can use our own set speed logic
         self._update_v_cruise_non_pcm(CS, _enabled, is_metric)
         self.update_speed_limit_assist_v_cruise_non_pcm()
+        # Kestrel voice set speed: every safety rule lives in voice_speed.evaluate
+        buttons_active = bool(CS.buttonEvents) or any(t > 0 for t in self.button_timers.values())
+        voice_kph = self.voice_speed.update(self.v_cruise_kph, self.v_cruise_min, _enabled, True, buttons_active)
+        if voice_kph is not None:
+          self.v_cruise_kph = voice_kph
         self.v_cruise_cluster_kph = self.v_cruise_kph
       else:
         self.v_cruise_kph = CS.cruiseState.speed * CV.MS_TO_KPH
