@@ -62,7 +62,7 @@ _ABSOLUTE = [
 ]
 _RELATIVE = [
   (rf"\b(?:speed\s+up|go\s+faster|increase\s+{_SPEED_NOUN}|raise\s+{_SPEED_NOUN}|bump\s+(?:it\s+)?up)\s+(?:by\s+)?(?P<n>{_NUM}){_UNIT}\b", +1),
-  (rf"\b(?:slow\s+down|go\s+slower|decrease\s+{_SPEED_NOUN}|lower\s+{_SPEED_NOUN}|drop\s+(?:it\s+)?(?:down\s+)?)\s+(?:by\s+)?(?P<n>{_NUM}){_UNIT}\b", -1),
+  (rf"\b(?:slow\s+down|go\s+slower|decrease\s+{_SPEED_NOUN}|lower\s+{_SPEED_NOUN}|drop(?:\s+it)?(?:\s+down)?)\s+(?:by\s+)?(?P<n>{_NUM}){_UNIT}\b", -1),
 ]
 
 

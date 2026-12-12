@@ -150,7 +150,8 @@ class SelfdriveD:
     self.state_machine = StateMachine()
     self.rk = Ratekeeper(100, print_delay_threshold=None)
 
-    self.ignored_processes = {'mapd', }
+    # kestreld is a voice assistant with no say in driving: it dying must never stop openpilot
+    self.ignored_processes = {'mapd', 'kestreld', }
 
     # Determine startup event
     is_remote = build_metadata.openpilot.comma_remote or build_metadata.openpilot.sunnypilot_remote

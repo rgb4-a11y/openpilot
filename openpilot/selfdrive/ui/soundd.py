@@ -136,7 +136,7 @@ class Soundd(QuietMode):
     if status:
       cloudlog.warning(f"soundd stream over/underflow: {status}")
     alert = self.get_sound_data(frames)
-    voice = self.kestrel.mix(frames, alert_active=self.current_alert != AudibleAlert.none)
+    voice = self.kestrel.mix(frames, alert_active=self.current_alert != AudibleAlert.none, volume=self.current_volume)
     data_out[:frames, 0] = np.clip(alert + voice, -1.0, 1.0)
 
   def update_alert(self, new_alert):

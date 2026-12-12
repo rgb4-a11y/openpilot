@@ -26,25 +26,30 @@ import numpy as np
 from openpilot.cereal import messaging
 from openpilot.common.constants import CV
 from openpilot.common.params import Params
+from openpilot.common.realtime import set_core_affinity
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.kestrel import speech
 from openpilot.sunnypilot.kestrel.gate import SpeakerGate
 from openpilot.sunnypilot.kestrel.ha_client import HAClient, HAError
-from openpilot.sunnypilot.kestrel.voice_speed import ACK_KEY, REQ_KEY, ABS_MAX_KPH, MAX_STEP_KPH
+from openpilot.sunnypilot.kestrel.voice_channel import VOICE_RATE, wav_to_rate
+from openpilot.sunnypilot.kestrel.voice_speed import ACK_KEY, REQ_KEY, ABS_MAX_KPH, MAX_STEP_KPH, REQUEST_MAX_AGE_S
 
 SAY_DIR = "/dev/shm" if platform.system() == "Linux" else "/tmp"
-SAMPLE_RATE = 16000
 MAX_FOLLOW_UPS = 2
 CONFIRM_LISTEN_S = 5.0
 COMMAND_LISTEN_S = 10.0
 SPEAKER_GATE_STT = "stt.speaker_gate"   # the only STT whose untagged text means Rich
+ACK_WAIT_S = REQUEST_MAX_AGE_S + 0.5    # past this, card can only call the request stale
+NICE = 10                              # below every driving process
+CORES = [0, 1, 2, 3]                   # little cores: off controls (4) and modeld (7)
+RESTART_MAX_S = 60.0
 
 
 def tone(freqs: list[tuple[float, float]], gain: float = 0.35) -> bytes:
   """Kestrel's own earcons: short sine glides, (Hz, seconds) segments with soft edges."""
   parts = []
   for f, d in freqs:
-    t = np.arange(int(SAMPLE_RATE * d)) / SAMPLE_RATE
+    t = np.arange(int(VOICE_RATE * d)) / VOICE_RATE
     seg = np.sin(2 * np.pi * f * t) * gain
     fade = min(len(seg) // 4, 400)
     if fade:
@@ -56,7 +61,7 @@ def tone(freqs: list[tuple[float, float]], gain: float = 0.35) -> bytes:
   with wave.open(buf, "wb") as w:
     w.setnchannels(1)
     w.setsampwidth(2)
-    w.setframerate(SAMPLE_RATE)
+    w.setframerate(VOICE_RATE)
     w.writeframes(pcm)
   return buf.getvalue()
 
@@ -103,6 +108,10 @@ class Kestrel:
       pass
 
   def play(self, wav: bytes) -> None:
+    try:
+      wav = wav_to_rate(wav)  # resample here, at low priority, never in soundd's loop
+    except Exception as e:
+      cloudlog.warning(f"kestrel resample failed: {e}")
     sid = uuid.uuid4().hex[:8]
     path = f"{SAY_DIR}/kestrel_say_{sid}.wav"
     with open(path, "wb") as f:
@@ -176,7 +185,7 @@ class Kestrel:
         if not reply.continue_conversation or follow_ups >= MAX_FOLLOW_UPS:
           return
         follow_ups += 1
-    except (HAError, OSError, Exception) as e:  # noqa: BLE001 - never let a turn kill the daemon
+    except (HAError, OSError, Exception) as e:  # never let a turn kill the daemon
       cloudlog.warning(f"kestrel turn failed: {e}")
       try:
         self.play(EARCON_OFFLINE)
@@ -213,13 +222,21 @@ class Kestrel:
 
     rid = uuid.uuid4().hex[:8]
     self.mem.put(REQ_KEY, {"id": rid, "kph": target_kph, "t": time.monotonic()})
+    # Wait out the request's whole life. Card refuses anything older than REQUEST_MAX_AGE_S, so once
+    # this wait ends without an answer the speed can no longer change behind her back.
     ack = None
-    for _ in range(20):
+    deadline = time.monotonic() + ACK_WAIT_S
+    while time.monotonic() < deadline:
       time.sleep(0.05)
       a = self.mem.get(ACK_KEY)
       if a and a.get("id") == rid:
         ack = a
         break
+    if ack is None:
+      try:
+        self.mem.remove(REQ_KEY)
+      except Exception:
+        pass
     if ack and ack.get("ok"):
       self.say(f"{target}.")
     else:
@@ -258,15 +275,46 @@ class Kestrel:
         if q is not None:
           q.put(pcm)
         elif self.state == "idle" and (worker is None or not worker.is_alive()):
-          if wake.process(pcm):
+          try:
+            woke = wake.process(pcm)
+          except Exception as e:  # one bad chunk must not take her down
+            cloudlog.warning(f"kestrel wake word failed on a chunk: {e}")
+            woke = False
+            self.need_wake_reset = True
+          if woke:
             cloudlog.info("kestrel wake")
             self.set_state("listening")
             worker = threading.Thread(target=self.turn, daemon=True)
             worker.start()
 
 
+def configure_process() -> None:
+  """Low priority, little cores: Kestrel never competes with the processes that drive."""
+  try:
+    os.nice(NICE)
+  except OSError:
+    pass
+  try:
+    set_core_affinity(CORES)
+  except OSError:
+    pass
+
+
 def main():
-  Kestrel().run()
+  configure_process()
+  # manager never restarts a process that exits, so kestreld restarts itself. selfdrived also ignores
+  # it (ignored_processes), so even a hard crash here can't disengage or block engaging.
+  backoff = 1.0
+  while True:
+    started = time.monotonic()
+    try:
+      Kestrel().run()
+    except Exception:
+      cloudlog.exception("kestreld crashed, restarting")
+    if time.monotonic() - started > RESTART_MAX_S:
+      backoff = 1.0
+    time.sleep(backoff)
+    backoff = min(backoff * 2, RESTART_MAX_S)
 
 
 if __name__ == "__main__":

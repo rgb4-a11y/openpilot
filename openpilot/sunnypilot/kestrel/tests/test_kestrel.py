@@ -31,6 +31,11 @@ from openpilot.sunnypilot.kestrel.voice_speed import ABS_MAX_KPH, evaluate
   ("slow down 10", SpeedCommand(-10, True)),
   ("increase speed by 3 mph", SpeedCommand(3, True)),
   ("lower the set speed by two", SpeedCommand(-2, True)),
+  ("drop it 20", SpeedCommand(-20, True)),
+  ("drop 20", SpeedCommand(-20, True)),
+  ("drop by 10", SpeedCommand(-10, True)),
+  ("drop it down 10", SpeedCommand(-10, True)),
+  ("drop it by five", SpeedCommand(-5, True)),
 ])
 def test_parse_speed(text, expected):
   assert parse_speed(text) == expected
@@ -85,6 +90,15 @@ class TestGate:
   def test_empty_refused(self):
     assert not SpeakerGate().check("   ").allowed
 
+  def test_unreadable_marker_refused(self):
+    # if Speaker Gate ever changes its tag format, a stranger's words must not pass as Rich's
+    for t in ("[speaker:unknown] set speed to 85", "<guest> lights on", "speaker=unknown set speed to 85",
+              "⟪who:unknown⟫ set speed to 85", "{unknown} open the garage"):
+      assert not SpeakerGate().check(t).allowed, t
+
+  def test_gate_off_passes_plain_text(self):
+    assert SpeakerGate(enabled=False).check("[note] lights on").allowed
+
   def test_custom_pattern(self):
     g = SpeakerGate(pattern=r"\s*<(?P<who>\w+)>\s*$")
     assert g.check("lights on <rich>").text == "lights on"
@@ -92,7 +106,7 @@ class TestGate:
 
 
 MPH = CV.MPH_TO_KPH
-BASE = dict(enabled=True, own_set_speed=True, v_cruise_kph=55 * MPH, v_cruise_min=20 * MPH, buttons_active=False)
+BASE = {"enabled": True, "own_set_speed": True, "v_cruise_kph": 55 * MPH, "v_cruise_min": 20 * MPH, "buttons_active": False}
 
 
 def req(kph, t=100.0):
@@ -186,10 +200,47 @@ class TestVoiceChannel:
     import threading
     ch.lock, ch.pos, ch.last_id, ch.out_rate = threading.Lock(), 0, None, 48000
     ch.audio = vc.load_wav_mono(self._wav(tmp_path, 48000, 100), 48000)
-    out = ch.mix(60, alert_active=True)
-    assert abs(out[0] - 0.5 * vc.DUCK_GAIN) < 1e-3
-    out = ch.mix(60, alert_active=False)
+    out = ch.mix(60, alert_active=False, volume=0.5)
+    assert abs(out[0] - 0.5 * vc.KESTREL_GAIN * 0.5) < 1e-3   # follows soundd's alert volume
+    out = ch.mix(60, alert_active=False, volume=1.0)
     assert abs(out[0] - 0.5 * vc.KESTREL_GAIN) < 1e-3 and out[40] == 0 and not ch.active
+
+  def test_alert_cuts_her_off(self, tmp_path):
+    from openpilot.sunnypilot.kestrel import voice_channel as vc
+    import threading
+    ch = vc.VoiceChannel.__new__(vc.VoiceChannel)
+    ch.lock, ch.pos, ch.last_id, ch.out_rate = threading.Lock(), 0, None, 48000
+    ch.audio = vc.load_wav_mono(self._wav(tmp_path, 48000, 1000), 48000)
+    assert not ch.mix(60, alert_active=True, volume=1.0).any()
+    assert not ch.active                                          # dropped, not paused
+    assert not ch.mix(60, alert_active=False, volume=1.0).any()   # nothing resumes after the alert
+
+  def test_never_louder_than_an_alert(self, tmp_path):
+    from openpilot.sunnypilot.kestrel import voice_channel as vc
+    import threading
+    ch = vc.VoiceChannel.__new__(vc.VoiceChannel)
+    ch.lock, ch.pos, ch.last_id, ch.out_rate = threading.Lock(), 0, None, 48000
+    clip = vc.load_wav_mono(self._wav(tmp_path, 48000, 100), 48000)   # samples at 0.5
+    for vol in (0.067, 0.2, 1.0, 3.0):
+      ch.audio, ch.pos = clip, 0
+      # an alert sample of the same level would play at 0.5 * min(vol, 1)
+      assert ch.mix(10, alert_active=False, volume=vol)[0] < 0.5 * min(vol, 1.0)
+
+  def test_long_off_rate_clip_refused_in_soundd(self, tmp_path):
+    from openpilot.sunnypilot.kestrel import voice_channel as vc
+    assert vc.load_wav_mono(self._wav(tmp_path, 16000, 16000 * 10), 48000) is None   # 10 s at 16 kHz: kestreld's job
+    assert len(vc.load_wav_mono(self._wav(tmp_path, 48000, 48000 * 10), 48000)) == 48000 * 10
+
+  def test_kestreld_resamples(self, tmp_path):
+    import io
+    import wave
+    from openpilot.sunnypilot.kestrel import voice_channel as vc
+    src = open(self._wav(tmp_path, 22050, 22050), "rb").read()
+    out = vc.wav_to_rate(src, 48000)
+    with wave.open(io.BytesIO(out), "rb") as w:
+      assert w.getframerate() == 48000 and abs(w.getnframes() - 48000) <= 1
+    same = vc.wav_to_rate(out, 48000)
+    assert same is out
 
   def test_poll_never_raises(self):
     from openpilot.sunnypilot.kestrel import voice_channel as vc

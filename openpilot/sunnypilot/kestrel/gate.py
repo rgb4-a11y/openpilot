@@ -15,6 +15,8 @@ from dataclasses import dataclass
 
 DEFAULT_PATTERN = r"⟪\s*speaker\s*:\s*(?P<who>[^:⟫]+?)\s*(?::\s*[\d.]+)?\s*⟫"
 DEFAULT_SPEAKERS = "rich"
+# anything that looks like a speaker tag: bracket pairs other than plain parentheses, or a "speaker:" field
+_MARKER_LIKE = re.compile(r"[⟪⟫\[\]<>{}«»]|\bspeaker\s*[:=]", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -35,6 +37,10 @@ class SpeakerGate:
     m = self.pattern.search(transcript)
     if not m:
       # Speaker Gate passes Rich's words through untagged; anything else never reaches here as words.
+      # But if the text carries something marker-like this pattern can't read (Speaker Gate changed
+      # its format, say), it is not plain Rich text: refuse it rather than guess.
+      if self.enabled and _MARKER_LIKE.search(transcript):
+        return GateResult(False, None, transcript)
       return GateResult(bool(transcript), "rich" if self.enabled else None, transcript)
     who = m.group("who").strip().lower()
     text = (transcript[:m.start()] + transcript[m.end():]).strip()
