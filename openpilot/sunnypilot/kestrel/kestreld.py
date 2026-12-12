@@ -5,11 +5,13 @@
     -> Kestrel pipeline STT on Home Assistant (Speaker Gate withholds anyone but Rich)
     -> gate check here (fails closed: not Rich = silence)
     -> speed command?  yes: confirm by voice, then ASK card via KestrelSpeedRequest
-                       no:  Kestrel's conversation agent (lights, questions, anything)
+    -> following distance?  yes: confirm by voice, then ASK selfdrived via KestrelPersonalityRequest
+    -> anything else: Kestrel's conversation agent (lights, questions, anything)
     -> reply in her pipeline voice, mixed into soundd
 
-kestreld never touches the car. The only path to the car is a set-speed request that card's
-voice_speed.evaluate accepts or refuses. If HA is unreachable she plays an offline tone and stops.
+kestreld never touches the car. The only paths to the car are a set-speed request that card's
+voice_speed.evaluate accepts or refuses, and a following-distance request that selfdrived's
+voice_personality.evaluate accepts or refuses. If HA is unreachable she plays an offline tone and stops.
 """
 import glob
 import io
@@ -30,6 +32,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.kestrel import speech
 from openpilot.sunnypilot.kestrel.gate import SpeakerGate
 from openpilot.sunnypilot.kestrel.ha_client import HAClient, HAError
+from openpilot.sunnypilot.kestrel import voice_personality as vp
 from openpilot.sunnypilot.kestrel.voice_speed import ACK_KEY, REQ_KEY, ABS_MAX_KPH, MAX_STEP_KPH
 
 SAY_DIR = "/dev/shm" if platform.system() == "Linux" else "/tmp"
@@ -83,6 +86,7 @@ class Kestrel:
     # latest car facts, updated by the main loop
     self.v_cruise_kph = 255.0
     self.engaged = False
+    self.personality: int | None = None   # selfdriveState.personality, None until first seen
     self.is_metric = self.params.get_bool("IsMetric")
     self.reload()
 
@@ -93,6 +97,7 @@ class Kestrel:
     self.gate = SpeakerGate(p.get("KestrelGatePattern") or None, p.get("KestrelGateSpeakers", return_default=True),
                             enabled=bool(p.get("KestrelGateEnabled", return_default=True)))
     self.speed_enabled = bool(p.get("KestrelSpeedEnabled", return_default=True))
+    self.personality_enabled = bool(p.get("KestrelPersonalityEnabled", return_default=True))
 
   # --- state + audio out ------------------------------------------------------
   def set_state(self, state: str) -> None:
@@ -162,12 +167,16 @@ class Kestrel:
         if not g.allowed or not g.text:
           return  # not Rich, or nothing said: complete silence, per his rule
 
-        # Speed only from the first thing said after the wake word (so a follow-up like "set it to 70"
-        # about the thermostat stays a house command), and never with Speaker Gate switched off.
-        speed_ok = self.speed_enabled and self.gate.enabled and follow_ups == 0
-        cmd = speech.parse_speed(g.text) if speed_ok else None
+        # Car commands only from the first thing said after the wake word (so a follow-up like
+        # "set it to 70" about the thermostat stays a house command), and never with Speaker Gate off.
+        car_ok = self.gate.enabled and follow_ups == 0
+        cmd = speech.parse_speed(g.text) if car_ok and self.speed_enabled else None
         if cmd is not None:
           self.speed_turn(cmd)
+          return
+        pcmd = speech.parse_personality(g.text) if car_ok and self.personality_enabled else None
+        if pcmd is not None:
+          self.personality_turn(pcmd)
           return
 
         reply = self.ha.converse(g.text, self.conversation_id)
@@ -211,21 +220,71 @@ class Kestrel:
       self.play(EARCON_CANCEL)
       return
 
-    rid = uuid.uuid4().hex[:8]
-    self.mem.put(REQ_KEY, {"id": rid, "kph": target_kph, "t": time.monotonic()})
-    ack = None
-    for _ in range(20):
-      time.sleep(0.05)
-      a = self.mem.get(ACK_KEY)
-      if a and a.get("id") == rid:
-        ack = a
-        break
+    ack = self.ask_car(REQ_KEY, ACK_KEY, {"kph": target_kph})
     if ack and ack.get("ok"):
       self.say(f"{target}.")
     else:
       reason = (ack or {}).get("reason", "no_answer")
       cloudlog.warning(f"kestrel speed refused: {reason}")
       self.say({"not_engaged": "Cruise isn't engaged.", "driver_buttons": "You've got the buttons, I'll leave it.",
+                "stale": "That took too long, so I left it."}.get(reason, "I couldn't change it."))
+
+  def ask_car(self, req_key: str, ack_key: str, body: dict) -> dict | None:
+    """Write a one-shot request for the car side to judge, and wait up to 1 s for its answer."""
+    rid = uuid.uuid4().hex[:8]
+    self.mem.put(req_key, {"id": rid, "t": time.monotonic(), **body})
+    for _ in range(20):
+      time.sleep(0.05)
+      a = self.mem.get(ack_key)
+      if a and a.get("id") == rid:
+        return a
+    return None
+
+  def op_long(self) -> bool:
+    try:
+      from opendbc.car.structs import car
+      cp = self.params.get("CarParams")
+      return bool(cp) and messaging.log_from_bytes(cp, car.CarParams).openpilotLongitudinalControl
+    except Exception:
+      return False
+
+  def personality_turn(self, cmd: speech.PersonalityCommand) -> None:
+    if not self.op_long():
+      self.say("Following distance only works when openpilot is driving the speed.")
+      return
+    current = self.personality
+    if cmd.target is not None:
+      target = cmd.target
+    elif current is None:
+      self.say("I can't see the following distance yet.")
+      return
+    else:
+      target = current + cmd.step
+      if target > vp.RELAXED:
+        self.say("You're already at the longest following distance.")
+        return
+      if target < vp.AGGRESSIVE:
+        self.say("You're already at the shortest following distance.")
+        return
+    name = vp.NAMES[target]
+    if target == current:
+      self.say(f"You're already on {name}.")
+      return
+
+    self.say(f"Following distance {name}?")
+    answer = self.gate.check(self.listen(CONFIRM_LISTEN_S))
+    if not answer.allowed or speech.parse_confirm(answer.text) is not True:
+      self.play(EARCON_CANCEL)
+      return
+
+    ack = self.ask_car(vp.REQ_KEY, vp.ACK_KEY, {"personality": target})
+    if ack and ack.get("ok"):
+      self.say(f"{name.capitalize()}.")
+    else:
+      reason = (ack or {}).get("reason", "no_answer")
+      cloudlog.warning(f"kestrel personality refused: {reason}")
+      self.say({"not_openpilot_long": "Following distance only works when openpilot is driving the speed.",
+                "driver_buttons": "You've got the distance button, I'll leave it.",
                 "stale": "That took too long, so I left it."}.get(reason, "I couldn't change it."))
 
   # --- main loop -------------------------------------------------------------------
@@ -246,6 +305,7 @@ class Kestrel:
         self.v_cruise_kph = sm["carState"].vCruise
       if sm.updated["selfdriveState"]:
         self.engaged = sm["selfdriveState"].enabled
+        self.personality = sm["selfdriveState"].personality.raw
 
       if self.need_wake_reset:
         wake.reset()

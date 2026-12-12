@@ -13,7 +13,8 @@ guess until it does.
 Rich says "Hey Kestrel" in his 2024 Sonata N Line. The comma wakes on the device, streams his request to
 Kestrel, his house assistant on Home Assistant (skynet), and plays her reply through the comma
 speaker. She can do anything she does in the house (lights and so on). She can also change cruise
-**set speed** by voice, after a spoken "yes".
+**set speed** and **following distance** (openpilot's driving personality) by voice, each after a
+spoken "yes".
 
 ```
 micd rawAudioData (16 kHz int16)
@@ -23,7 +24,10 @@ micd rawAudioData (16 kHz int16)
   -> speech.parse_speed?
        yes: "Set 62?" -> listen -> gate -> parse_confirm -> memory param KestrelSpeedRequest
             -> card (VCruiseHelper) -> voice_speed.evaluate() accepts/refuses -> KestrelSpeedAck
-       no:  assist_pipeline/run intent only (text) -> reply text
+  -> speech.parse_personality?   (added 2026-12-11)
+       yes: "Following distance relaxed?" -> listen -> gate -> parse_confirm -> KestrelPersonalityRequest
+            -> selfdrived (next to the distance button) -> voice_personality.evaluate() -> KestrelPersonalityAck
+  -> neither: assist_pipeline/run intent only (text) -> reply text
   -> POST /api/tts_get_url (wav 16k mono) -> /dev/shm wav -> KestrelSay -> soundd mixes it in
 ```
 
@@ -33,13 +37,19 @@ bypass it.
 
 ## Hard requirements: verify each one
 
-1. **The car can only be reached through set speed.** kestreld must never touch steering, braking,
-   lane changes or anything other than `v_cruise_kph`. Grep for anything else.
+1. **The car can only be reached through set speed and following distance.** kestreld must never
+   touch steering, braking, lane changes or anything other than `v_cruise_kph` and
+   `LongitudinalPersonality`. Grep for anything else.
 2. **Every rule that decides whether speed changes lives in `voice_speed.evaluate`, in card.**
    Rules: openpilot longitudinal on its own set speed (non-PCM branch only), engaged, request under
    3 s old and used once, target within [v_cruise_min, 85 mph], at most ±20 mph from the current set
    speed, and refused on any frame where a cruise button is active. kestreld's own pre-checks are
    only there for friendly speech. They are not the safety layer.
+   Following distance works the same way: every rule lives in `voice_personality.evaluate`, in
+   selfdrived. Rules: openpilot longitudinal (the distance button's own condition), request under 3 s
+   old and used once, target one of aggressive 0 / standard 1 / relaxed 2, refused on any frame with
+   a distance-button event. Engagement is not required, as for the button. A change raises the same
+   `personalityChanged` alert as the button.
 3. **Speaker Gate fails closed.** Only Rich may command her. Anyone else gets total silence, and that
    includes the "yes" that confirms a speed change. The real Speaker Gate contract was read from live
    pipeline runs on 2026-12-08: Rich's words come through as **plain text**. Anyone else's words are
@@ -63,8 +73,10 @@ bypass it.
 | `openpilot/sunnypilot/kestrel/kestreld.py` | Main process: wake loop, turn thread, speed confirm flow, earcons |
 | `openpilot/sunnypilot/kestrel/ha_client.py` | HA websocket pipeline client + TTS over REST |
 | `openpilot/sunnypilot/kestrel/gate.py` | Speaker Gate check (fail closed) |
-| `openpilot/sunnypilot/kestrel/speech.py` | Pure parsing: speed commands, yes/no, number words |
+| `openpilot/sunnypilot/kestrel/speech.py` | Pure parsing: speed and following-distance commands, yes/no, number words |
 | `openpilot/sunnypilot/kestrel/voice_speed.py` | Card-side speed fence (`evaluate`) + `VoiceSpeed` poller |
+| `openpilot/sunnypilot/kestrel/voice_personality.py` | selfdrived-side following-distance fence (`evaluate`) + `VoicePersonality` poller |
+| `openpilot/selfdrive/selfdrived/selfdrived.py` | Hook: VoicePersonality right after the distance-button handling |
 | `openpilot/sunnypilot/kestrel/voice_channel.py` | soundd mixer channel for her voice |
 | `openpilot/sunnypilot/kestrel/wakeword.py` | microWakeWord wrapper, loads vendored libs by `platform.machine()` |
 | `openpilot/sunnypilot/kestrel/models/hey_kestrel.*` | The house's own Hey Kestrel model (cutoff 0.9, window 5) |
@@ -72,7 +84,7 @@ bypass it.
 | `openpilot/third_party/kestrel_ww/aarch64/` | Vendored pymicro-wakeword 2.5.0 + pymicro-features 2.0.2 (`.so` force-added) |
 | `openpilot/selfdrive/car/cruise.py` | Hook: VoiceSpeed after `_update_v_cruise_non_pcm` |
 | `openpilot/selfdrive/ui/soundd.py` | Hook: mixes VoiceChannel into the output callback |
-| `openpilot/common/params_keys.h` | 12 new Kestrel keys |
+| `openpilot/common/params_keys.h` | 16 new Kestrel keys (incl. `KestrelPersonalityEnabled/Request/Ack`) |
 | `openpilot/system/manager/process_config.py` | `kestreld` process, gated by `kestrel()` |
 
 ## Specific things I am unsure of: check these
@@ -138,6 +150,11 @@ bypass it.
   silence; empty audio gets silence; speed yes sets 62; speed no leaves it; a stranger's "yes" leaves
   it; 90 mph is refused; disengaged is refused; HA offline plays the tone and returns to idle. This
   harness is not in the repo. Rebuild it if useful.
+- 2026-12-11, following distance: the suite is 138 tests (Windows venv, stubbed Params). New: distance
+  phrases and near-misses ("is there more room in the garage", "back off the volume"), every
+  `voice_personality.evaluate` rule, the poller never raising and using an id once.
+  `Kestrel.personality_turn` was run against a fake car side: yes sets it, no plays the cancel tone,
+  a stranger's yes is refused, already-at-the-end and stock longitudinal are refused in speech.
 - Not tested: anything on the device, real HA, the wake word, or audio playback.
 
 ## Setup once the code is right

@@ -1,6 +1,7 @@
 """Pure text parsing for Kestrel's car commands. No I/O, so it is unit tested offline.
 
-Only cruise SET SPEED is ever parsed into a car action. Everything else goes to Kestrel in HA.
+Only cruise SET SPEED and FOLLOWING DISTANCE are ever parsed into car actions. Everything else goes
+to Kestrel in HA.
 """
 import re
 from dataclasses import dataclass
@@ -67,11 +68,7 @@ _RELATIVE = [
 
 
 def parse_speed(text: str) -> SpeedCommand | None:
-  t = normalize(text)
-  # Strip a leading address ("kestrel", "hey kestrel", "k") left in the transcript.
-  t = re.sub(r"^(?:hey\s+)?(?:kestrel|k)\s+", "", t)
-  t = re.sub(r"^(?:please|can you|could you|would you)\s+", "", t)
-  t = re.sub(r"\s+please$", "", t)
+  t = _strip_address(normalize(text))
   for pat in _ABSOLUTE:
     m = re.search(pat, t)
     if m and (n := words_to_int(m.group("n"))) is not None:
@@ -80,6 +77,60 @@ def parse_speed(text: str) -> SpeedCommand | None:
     m = re.search(pat, t)
     if m and (n := words_to_int(m.group("n"))) is not None:
       return SpeedCommand(sign * n, relative=True)
+  return None
+
+
+def _strip_address(t: str) -> str:
+  # Strip a leading address ("kestrel", "hey kestrel", "k") left in the transcript.
+  t = re.sub(r"^(?:hey\s+)?(?:kestrel|k)\s+", "", t)
+  t = re.sub(r"^(?:please|can you|could you|would you)\s+", "", t)
+  return re.sub(r"\s+please$", "", t)
+
+
+# Following distance (openpilot's "driving personality"): aggressive @0, standard @1, relaxed @2.
+@dataclass(frozen=True)
+class PersonalityCommand:
+  target: int | None = None   # 0 aggressive, 1 standard, 2 relaxed
+  step: int = 0               # +1 = more distance (toward relaxed), -1 = less
+
+
+_LEVELS = {
+  "relaxed": 2, "relax": 2, "far": 2, "long": 2, "farthest": 2, "furthest": 2, "longest": 2,
+  "standard": 1, "normal": 1, "medium": 1, "default": 1, "middle": 1,
+  "aggressive": 0, "close": 0, "short": 0, "tight": 0, "near": 0, "closest": 0, "shortest": 0,
+}
+_LEVEL = "|".join(sorted(_LEVELS, key=len, reverse=True))
+_DIST_NOUN = r"(?:the\s+)?(?:following\s+distance|follow\s+distance|following\s+gap|follow\s+gap|gap|driving\s+personality|personality)"
+_ROOM = r"(?:distance|gap|following\s+distance|follow\s+distance)"
+
+_P_ABSOLUTE = [
+  rf"\b(?:set|change|put|make|switch)\s+{_DIST_NOUN}\s+(?:to|on)\s+(?P<lv>{_LEVEL})\b",
+  rf"^{_DIST_NOUN}\s+(?:to\s+)?(?P<lv>{_LEVEL})\s*$",
+  rf"^(?:use\s+|go\s+)?(?P<lv>{_LEVEL})\s+(?:following\s+distance|follow\s+distance|following|gap|personality)\s*$",
+  rf"^(?:switch|go|change)\s+to\s+(?P<lv>relaxed|standard|aggressive)(?:\s+(?:mode|personality))?\s*$",
+]
+_P_RELATIVE = [
+  (rf"\b(?:more|increase|lengthen|widen)\s+(?:the\s+)?{_ROOM}\b", +1),
+  (rf"\b(?:longer|bigger|larger|wider)\s+(?:following\s+distance|follow\s+distance|gap)\b", +1),
+  (r"\bgive\s+(?:me|us)\s+(?:a\s+(?:bit|little)\s+)?(?:more|a\s+bigger|a\s+longer)\s+(?:room|space|gap|distance)\b", +1),
+  (r"^(?:back\s+off|drop\s+back|fall\s+back|hang\s+back)(?:\s+(?:a\s+(?:bit|little)|some))?\s*$", +1),
+  (r"\bfollow\s+(?:further|farther)(?:\s+back)?\b", +1),
+  (rf"\b(?:less|decrease|reduce|shorten|shrink)\s+(?:the\s+)?{_ROOM}\b", -1),
+  (r"\b(?:shorter|smaller|tighter)\s+(?:following\s+distance|follow\s+distance|gap)\b", -1),
+  (r"\bfollow\s+closer\b", -1),
+  (r"\b(?:close|tighten)\s+(?:up\s+)?(?:the|that)\s+gap\b", -1),
+]
+
+
+def parse_personality(text: str) -> PersonalityCommand | None:
+  t = _strip_address(normalize(text))
+  for pat in _P_ABSOLUTE:
+    m = re.search(pat, t)
+    if m:
+      return PersonalityCommand(target=_LEVELS[m.group("lv")])
+  for pat, step in _P_RELATIVE:
+    if re.search(pat, t):
+      return PersonalityCommand(step=step)
   return None
 
 

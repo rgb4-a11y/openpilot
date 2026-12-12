@@ -284,3 +284,121 @@ class TestTranscribeSttCheck:
     from openpilot.sunnypilot.kestrel.ha_client import HAError
     with pytest.raises(HAError):
       self._run([self.RUN_START, self.STT_END], "stt.speaker_gate")
+
+
+# --- following distance (driving personality) ---------------------------------------------------
+from openpilot.sunnypilot.kestrel.speech import PersonalityCommand, parse_personality  # noqa: E402
+from openpilot.sunnypilot.kestrel import voice_personality as vp  # noqa: E402
+
+REL, STD, AGG = PersonalityCommand(target=2), PersonalityCommand(target=1), PersonalityCommand(target=0)
+MORE, LESS = PersonalityCommand(step=1), PersonalityCommand(step=-1)
+
+
+@pytest.mark.parametrize("text,expected", [
+  ("Set following distance to relaxed", REL),
+  ("kestrel, set the following distance to far.", REL),
+  ("change the gap to normal", STD),
+  ("following distance standard", STD),
+  ("follow distance aggressive", AGG),
+  ("personality relaxed", REL),
+  ("switch to aggressive mode", AGG),
+  ("relaxed following distance", REL),
+  ("close gap", AGG),
+  ("more following distance", MORE),
+  ("increase the following distance", MORE),
+  ("give me more room", MORE),
+  ("back off a bit", MORE),
+  ("follow further back", MORE),
+  ("less following distance", LESS),
+  ("follow closer please", LESS),
+  ("close the gap", LESS),
+  ("tighten up the gap", LESS),
+])
+def test_parse_personality(text, expected):
+  assert parse_personality(text) == expected
+
+
+@pytest.mark.parametrize("text", [
+  "turn on the office lights",
+  "how far is the next gas station",
+  "is there more room in the garage",
+  "set the thermostat to normal",
+  "play something relaxing",
+  "set speed to 55",
+  "back off the volume",
+  "what's the distance to home",
+  "",
+])
+def test_not_personality(text):
+  assert parse_personality(text) is None
+
+
+def test_speed_wins_over_personality():
+  # kestreld checks speed first; make sure speed phrases are not distance phrases either way
+  assert parse_personality("speed up by five") is None
+  assert parse_speed("set following distance to relaxed") is None
+
+
+class TestPersonalityFence:
+  def _req(self, p=2, age=0.0):
+    return {"id": "a", "personality": p, "t": 100.0 - age}
+
+  def test_ok(self):
+    assert vp.evaluate(self._req(), 100.0, True, False) == (2, "ok")
+
+  def test_ok_disengaged_is_fine(self):
+    assert vp.evaluate(self._req(0), 100.0, True, False) == (0, "ok")
+
+  def test_stale(self):
+    assert vp.evaluate(self._req(age=vp.REQUEST_MAX_AGE_S + 0.1), 100.0, True, False) == (None, "stale")
+
+  def test_future(self):
+    assert vp.evaluate(self._req(age=-2.0), 100.0, True, False) == (None, "stale")
+
+  def test_stock_long_refused(self):
+    assert vp.evaluate(self._req(), 100.0, False, False) == (None, "not_openpilot_long")
+
+  def test_button_wins(self):
+    assert vp.evaluate(self._req(), 100.0, True, True) == (None, "driver_buttons")
+
+  @pytest.mark.parametrize("p", [3, -1, "relaxed", 1.5, True, None])
+  def test_bad_value(self, p):
+    assert vp.evaluate(self._req(p), 100.0, True, False) == (None, "bad_request")
+
+  def test_garbage(self):
+    assert vp.evaluate({}, 100.0, True, False) == (None, "bad_request")
+    assert vp.evaluate({"personality": 1, "t": "x"}, 100.0, True, False) == (None, "bad_request")
+
+
+class TestVoicePersonalityUpdate:
+  Mem = TestVoiceSpeedUpdate.Mem
+
+  def _vp(self, val):
+    o = vp.VoicePersonality.__new__(vp.VoicePersonality)
+    o.mem, o.frame, o.last_id = self.Mem(val), vp.POLL_EVERY - 1, None
+    return o
+
+  @pytest.mark.parametrize("val", ["{not json", ["a"], 5, RuntimeError("io"), {"id": "x", "personality": "far", "t": 0}])
+  def test_garbage_never_raises(self, val):
+    assert self._vp(val).update(True, False) is None
+
+  def test_ok_once(self):
+    import time
+    o = self._vp({"id": "a", "personality": 0, "t": time.monotonic()})
+    assert o.update(True, False) == 0
+    assert o.mem.acks[-1] == {"id": "a", "ok": True, "reason": "ok", "personality": 0} and o.mem.v is None
+
+  def test_same_id_used_once(self):
+    import time
+    req = {"id": "a", "personality": 2, "t": time.monotonic()}
+    o = self._vp(req)
+    assert o.update(True, False) == 2
+    o.mem.v = dict(req)
+    for _ in range(vp.POLL_EVERY):
+      assert o.update(True, False) is None
+
+  def test_refusal_acked(self):
+    import time
+    o = self._vp({"id": "b", "personality": 2, "t": time.monotonic()})
+    assert o.update(False, False) is None
+    assert o.mem.acks[-1]["reason"] == "not_openpilot_long" and not o.mem.acks[-1]["ok"]
