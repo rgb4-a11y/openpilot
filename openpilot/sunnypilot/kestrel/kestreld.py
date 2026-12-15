@@ -6,12 +6,20 @@
     -> gate check here (fails closed: not Rich = silence)
     -> speed command?  yes: confirm by voice, then ASK card via KestrelSpeedRequest
     -> following distance?  yes: confirm by voice, then ASK selfdrived via KestrelPersonalityRequest
+    -> "mark that"?  ASK the UI to press the bookmark (KestrelBookmarkRequest), note it in marks.jsonl
+    -> "why did it let go" / "what was that"?  answer from her DriveLog of drops and alerts (read-only)
     -> anything else: Kestrel's conversation agent (lights, questions, anything)
     -> reply in her pipeline voice, mixed into soundd
 
 kestreld never touches the car. The only paths to the car are a set-speed request that card's
 voice_speed.evaluate accepts or refuses, and a following-distance request that selfdrived's
-voice_personality.evaluate accepts or refuses. If HA is unreachable she plays an offline tone and stops.
+voice_personality.evaluate accepts or refuses. A bookmark only keeps a log segment. If HA is unreachable
+she plays an offline tone and stops.
+
+Bench mode (KestrelBench, set over SSH): with the car off, manager runs kestreld, micd and soundd parked so
+the wake word, Speaker Gate and her voice can be tried in the garage. Car commands are refused while
+parked. It turns itself off after BENCH_MAX_S, when the car starts, and on reboot. The scripted check
+is `python -m openpilot.sunnypilot.kestrel.check`.
 """
 import glob
 import io
@@ -29,7 +37,7 @@ from openpilot.cereal import messaging
 from openpilot.common.constants import CV
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
-from openpilot.sunnypilot.kestrel import speech
+from openpilot.sunnypilot.kestrel import bookmark, explain, speech
 from openpilot.sunnypilot.kestrel.gate import SpeakerGate
 from openpilot.sunnypilot.kestrel.ha_client import HAClient, HAError
 from openpilot.sunnypilot.kestrel import voice_personality as vp
@@ -41,6 +49,8 @@ MAX_FOLLOW_UPS = 2
 CONFIRM_LISTEN_S = 5.0
 COMMAND_LISTEN_S = 10.0
 SPEAKER_GATE_STT = "stt.speaker_gate"   # the only STT whose untagged text means Rich
+BENCH_MAX_S = 30 * 60
+ONROAD_CHECK_S = 1.0
 
 
 def tone(freqs: list[tuple[float, float]], gain: float = 0.35) -> bytes:
@@ -87,6 +97,12 @@ class Kestrel:
     self.v_cruise_kph = 255.0
     self.engaged = False
     self.personality: int | None = None   # selfdriveState.personality, None until first seen
+    self.v_ego = 0.0
+    self.lat_active = False
+    self.onroad = False
+    self.drive = explain.DriveLog()       # fed by the main loop, read by the turn thread under self.lock
+    self.wake_mono = 0.0
+    self.wake_wall = 0.0
     self.is_metric = self.params.get_bool("IsMetric")
     self.reload()
 
@@ -98,6 +114,8 @@ class Kestrel:
                             enabled=bool(p.get("KestrelGateEnabled", return_default=True)))
     self.speed_enabled = bool(p.get("KestrelSpeedEnabled", return_default=True))
     self.personality_enabled = bool(p.get("KestrelPersonalityEnabled", return_default=True))
+    self.mark_enabled = bool(p.get("KestrelMarkEnabled", return_default=True))
+    self.explain_enabled = bool(p.get("KestrelExplainEnabled", return_default=True))
 
   # --- state + audio out ------------------------------------------------------
   def set_state(self, state: str) -> None:
@@ -167,14 +185,28 @@ class Kestrel:
         if not g.allowed or not g.text:
           return  # not Rich, or nothing said: complete silence, per his rule
 
+        # Read-only car questions and marks, also only as the first thing said.
+        if follow_ups == 0:
+          mcmd = speech.parse_mark(g.text) if self.mark_enabled else None
+          if mcmd is not None:
+            self.mark_turn(mcmd)
+            return
+          kind = speech.parse_explain(g.text) if self.explain_enabled else None
+          if kind is not None:
+            self.explain_turn(kind)
+            return
+
         # Car commands only from the first thing said after the wake word (so a follow-up like
         # "set it to 70" about the thermostat stays a house command), and never with Speaker Gate off.
         car_ok = self.gate.enabled and follow_ups == 0
         cmd = speech.parse_speed(g.text) if car_ok and self.speed_enabled else None
+        pcmd = speech.parse_personality(g.text) if car_ok and self.personality_enabled and cmd is None else None
+        if (cmd is not None or pcmd is not None) and not self.onroad:
+          self.say("The car's off, so I won't touch it. That would have worked on the road.")
+          return
         if cmd is not None:
           self.speed_turn(cmd)
           return
-        pcmd = speech.parse_personality(g.text) if car_ok and self.personality_enabled else None
         if pcmd is not None:
           self.personality_turn(pcmd)
           return
@@ -185,7 +217,7 @@ class Kestrel:
         if not reply.continue_conversation or follow_ups >= MAX_FOLLOW_UPS:
           return
         follow_ups += 1
-    except (HAError, OSError, Exception) as e:  # noqa: BLE001 - never let a turn kill the daemon
+    except (HAError, OSError, Exception) as e:
       cloudlog.warning(f"kestrel turn failed: {e}")
       try:
         self.play(EARCON_OFFLINE)
@@ -228,6 +260,36 @@ class Kestrel:
       cloudlog.warning(f"kestrel speed refused: {reason}")
       self.say({"not_engaged": "Cruise isn't engaged.", "driver_buttons": "You've got the buttons, I'll leave it.",
                 "stale": "That took too long, so I left it."}.get(reason, "I couldn't change it."))
+
+  def mark_turn(self, cmd: speech.MarkCommand) -> None:
+    with self.lock:
+      alert = self.drive.last_alert(time.monotonic())
+    mark = {
+      "time": bookmark.est_now(self.wake_wall or time.time()),  # noqa: TID251 - a mark needs the wall clock
+      "unix": round(self.wake_wall or time.time(), 2),  # noqa: TID251
+      "segment": bookmark.current_segment(),
+      "note": cmd.note,
+      "mph": round(self.v_ego * CV.MS_TO_MPH, 1),
+      "steering": self.lat_active,
+      "engaged": self.engaged,
+      "last_alert": None if alert is None else {"text": f"{alert.text1} {alert.text2}".strip(), "event": alert.name,
+                                                "seconds_before": round(self.wake_mono - alert.t, 1)},
+    }
+    ack = self.ask_car(bookmark.REQ_KEY, bookmark.ACK_KEY, {})
+    mark["bookmark"] = bool(ack and ack.get("ok"))
+    saved = bookmark.save_mark(mark)
+    cloudlog.event("kestrel_mark", **mark)
+    if mark["bookmark"]:
+      self.say("Marked, with your note." if cmd.note and saved else "Marked.")
+    elif saved:
+      self.say("I noted it, but the bookmark didn't take.")
+    else:
+      self.say("I couldn't mark that.")
+
+  def explain_turn(self, kind: str) -> None:
+    with self.lock:
+      answer = self.drive.explain(time.monotonic(), kind)
+    self.say(answer)
 
   def ask_car(self, req_key: str, ack_key: str, body: dict) -> dict | None:
     """Write a one-shot request for the car side to judge, and wait up to 1 s for its answer."""
@@ -294,18 +356,34 @@ class Kestrel:
     wake = WakeWord()
     cloudlog.info(f"kestreld up, wake word '{wake.name}'")
     audio_sock = messaging.sub_sock("rawAudioData", conflate=False)
-    sm = messaging.SubMaster(["carState", "selfdriveState"])
+    sm = messaging.SubMaster(["carState", "selfdriveState", "carControl"])
+    # every onroad event list, not just the latest, so a one-frame disable reason is never missed
+    event_socks = [messaging.sub_sock(s, conflate=False) for s in ("onroadEvents", "onroadEventsSP")]
     self.set_state("idle")
     worker: threading.Thread | None = None
+
+    self.onroad = not self.params.get_bool("IsOffroad")
+    bench_until = None
+    if not self.onroad and self.params.get_bool("KestrelBench"):
+      bench_until = time.monotonic() + BENCH_MAX_S
+      cloudlog.info("kestreld bench mode")
+      worker = threading.Thread(target=self.bench_hello, daemon=True)
+      worker.start()
+    next_onroad_check = 0.0
 
     while True:
       msgs = messaging.drain_sock(audio_sock, wait_for_one=True)
       sm.update(0)
-      if sm.updated["carState"]:
-        self.v_cruise_kph = sm["carState"].vCruise
-      if sm.updated["selfdriveState"]:
-        self.engaged = sm["selfdriveState"].enabled
-        self.personality = sm["selfdriveState"].personality.raw
+      now = time.monotonic()
+      self.feed(sm, event_socks, now)
+
+      if now >= next_onroad_check:
+        next_onroad_check = now + ONROAD_CHECK_S
+        self.onroad = not self.params.get_bool("IsOffroad")
+        if bench_until is not None and (self.onroad or now > bench_until):
+          cloudlog.info("kestreld bench mode over")
+          self.params.put_bool("KestrelBench", False)   # manager stops us (and micd, soundd) if parked
+          bench_until = None
 
       if self.need_wake_reset:
         wake.reset()
@@ -320,9 +398,43 @@ class Kestrel:
         elif self.state == "idle" and (worker is None or not worker.is_alive()):
           if wake.process(pcm):
             cloudlog.info("kestrel wake")
+            self.wake_mono, self.wake_wall = time.monotonic(), time.time()  # noqa: TID251 - wall clock for marks
             self.set_state("listening")
             worker = threading.Thread(target=self.turn, daemon=True)
             worker.start()
+
+  def feed(self, sm, event_socks, now: float) -> None:
+    """Latest car facts for her answers. Never raises: a bad message just isn't remembered."""
+    try:
+      with self.lock:
+        if sm.updated["carState"]:
+          cs = sm["carState"]
+          self.v_cruise_kph = cs.vCruise
+          self.v_ego = cs.vEgo
+          self.drive.driver(now, cs.steeringPressed, cs.brakePressed, cs.gasPressed)
+        if sm.updated["carControl"]:
+          self.lat_active = sm["carControl"].latActive
+          self.drive.car(now, lat_active=self.lat_active)
+        if sm.updated["selfdriveState"]:
+          ss = sm["selfdriveState"]
+          self.engaged = ss.enabled
+          self.personality = ss.personality.raw
+          self.drive.car(now, enabled=ss.enabled)
+          self.drive.alert(now, ss.alertText1, ss.alertText2, ss.alertType)
+        for sock in event_socks:
+          for m in messaging.drain_sock(sock):
+            evs = m.onroadEvents if m.which() == "onroadEvents" else m.onroadEventsSP.events
+            self.drive.onroad_events(now, explain.from_capnp(evs))
+    except Exception as e:
+      cloudlog.warning(f"kestrel feed failed: {e}")
+
+  def bench_hello(self) -> None:
+    try:
+      self.set_state("thinking")
+      self.say("Bench mode. Say hey Kestrel.")
+    finally:
+      self.set_state("idle")
+      self.need_wake_reset = True
 
 
 def main():

@@ -107,11 +107,11 @@ _P_ABSOLUTE = [
   rf"\b(?:set|change|put|make|switch)\s+{_DIST_NOUN}\s+(?:to|on)\s+(?P<lv>{_LEVEL})\b",
   rf"^{_DIST_NOUN}\s+(?:to\s+)?(?P<lv>{_LEVEL})\s*$",
   rf"^(?:use\s+|go\s+)?(?P<lv>{_LEVEL})\s+(?:following\s+distance|follow\s+distance|following|gap|personality)\s*$",
-  rf"^(?:switch|go|change)\s+to\s+(?P<lv>relaxed|standard|aggressive)(?:\s+(?:mode|personality))?\s*$",
+  r"^(?:switch|go|change)\s+to\s+(?P<lv>relaxed|standard|aggressive)(?:\s+(?:mode|personality))?\s*$",
 ]
 _P_RELATIVE = [
   (rf"\b(?:more|increase|lengthen|widen)\s+(?:the\s+)?{_ROOM}\b", +1),
-  (rf"\b(?:longer|bigger|larger|wider)\s+(?:following\s+distance|follow\s+distance|gap)\b", +1),
+  (r"\b(?:longer|bigger|larger|wider)\s+(?:following\s+distance|follow\s+distance|gap)\b", +1),
   (r"\bgive\s+(?:me|us)\s+(?:a\s+(?:bit|little)\s+)?(?:more|a\s+bigger|a\s+longer)\s+(?:room|space|gap|distance)\b", +1),
   (r"^(?:back\s+off|drop\s+back|fall\s+back|hang\s+back)(?:\s+(?:a\s+(?:bit|little)|some))?\s*$", +1),
   (r"\bfollow\s+(?:further|farther)(?:\s+back)?\b", +1),
@@ -156,3 +156,54 @@ def parse_confirm(text: str) -> bool | None:
 
 def speakable_speed(value: int, metric: bool) -> str:
   return f"{value} {'kilometers an hour' if metric else 'miles an hour'}"
+
+
+# "Mark that": drop a bookmark on this moment of the drive, with an optional spoken note.
+# Read-only for the car: a bookmark only tells loggerd to keep the segment.
+@dataclass(frozen=True)
+class MarkCommand:
+  note: str = ""
+
+
+_MARK = [
+  r"^(?:mark|bookmark|flag|clip)\s+(?:that|this|it|here)(?:\s+(?:spot|moment|one|bit|part))?(?:\s+(?P<note>.+))?$",
+  r"^(?:drop|leave|add|make)\s+a\s+(?:bookmark|mark|marker|flag)(?:\s+(?:here|there|now))?(?:\s+(?P<note>.+))?$",
+  r"^bookmark(?:\s+(?P<note>.+))?$",
+]
+
+
+def parse_mark(text: str) -> MarkCommand | None:
+  t = _strip_address(normalize(text))
+  for pat in _MARK:
+    m = re.match(pat, t)
+    if m:
+      note = (m.group("note") or "").strip()
+      note = re.sub(r"^(?:because|cause|since|as|note|saying)\s+", "", note)
+      return MarkCommand(note)
+  return None
+
+
+# "Why did it let go?" / "What was that?": explain the last drop-out or alert. Read-only.
+DROP, ALERT, EITHER = "drop", "alert", "either"
+
+_SUBJ = r"(?:it|you|she|openpilot|open\s+pilot|sunnypilot|sunny\s+pilot|the\s+car|steering|the\s+steering|autopilot|cruise)"
+_DROP_VERB = (r"(?:let\s+go|disengage|disengaged|drop(?:\s+out)?|dropped(?:\s+out)?|cut\s+out|turn\s+off|turned\s+off|" +
+              r"stop\s+steering|stopped\s+steering|give\s+up|gave\s+up|quit|bail(?:\s+out)?|kick\s+out|kicked\s+out|" +
+              r"shut\s+off|beep|beeped|freak\s+out|panic)")
+_EXPLAIN = [
+  (rf"^why\s+(?:did|does|do|is|was|has)\s+{_SUBJ}\s+(?:just\s+)?{_DROP_VERB}\b", DROP),
+  (rf"^why\s+{_SUBJ}\s+(?:just\s+)?{_DROP_VERB}\b", DROP),
+  (rf"^what\s+(?:made|caused)\s+{_SUBJ}\s+(?:to\s+)?{_DROP_VERB}\b", DROP),
+  (r"^what\s+(?:was|is)\s+(?:that|the)\s+(?:alert|beep|warning|sound|noise|message|chime|ding)\b", ALERT),
+  (r"^what\s+did\s+(?:that|the\s+screen|it)\s+(?:say|mean)\b", ALERT),
+  (r"^what\s+(?:was|is)\s+that(?:\s+about)?$", EITHER),
+  (r"^what\s+(?:just\s+)?happened(?:\s+there)?$", EITHER),
+]
+
+
+def parse_explain(text: str) -> str | None:
+  t = _strip_address(normalize(text))
+  for pat, kind in _EXPLAIN:
+    if re.search(pat, t):
+      return kind
+  return None
