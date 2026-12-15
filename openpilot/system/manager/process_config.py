@@ -56,8 +56,13 @@ def not_long_maneuver(started: bool, params: Params, CP: car.CarParams) -> bool:
 def qcomgps(started: bool, params: Params, CP: car.CarParams) -> bool:
   return started and not ublox_available()
 
+def kestrel_bench(started: bool, params: Params, CP: car.CarParams) -> bool:
+  # Kestrel bench test with the car off: kestreld, micd and soundd run parked. Cleared on reboot,
+  # and kestreld turns it off by itself after 30 minutes.
+  return not started and params.get_bool("KestrelEnabled") and params.get_bool("KestrelBench")
+
 def kestrel(started: bool, params: Params, CP: car.CarParams) -> bool:
-  return started and not CP.notCar and params.get_bool("KestrelEnabled")
+  return (started and not CP.notCar and params.get_bool("KestrelEnabled")) or kestrel_bench(started, params, CP)
 
 def always_run(started: bool, params: Params, CP: car.CarParams) -> bool:
   return True
@@ -124,7 +129,7 @@ procs = [
   PythonProcess("webcamerad", "openpilot.system.camerad.webcam.camerad", driverview, enabled=WEBCAM),
   PythonProcess("proclogd", "openpilot.system.proclogd", only_onroad, enabled=platform.system() != "Darwin"),
   PythonProcess("journald", "openpilot.system.journald", only_onroad, platform.system() != "Darwin"),
-  PythonProcess("micd", "openpilot.system.micd", iscar),
+  PythonProcess("micd", "openpilot.system.micd", or_(iscar, kestrel_bench)),
   PythonProcess("kestreld", "openpilot.sunnypilot.kestrel.kestreld", kestrel),
   PythonProcess("timed", "openpilot.system.timed", always_run, enabled=not PC),
 
@@ -135,7 +140,7 @@ procs = [
 
   PythonProcess("sensord", "openpilot.system.sensord.sensord", only_onroad, enabled=not PC),
   PythonProcess("ui", "openpilot.selfdrive.ui.ui", always_run),
-  PythonProcess("soundd", "openpilot.selfdrive.ui.soundd", driverview),
+  PythonProcess("soundd", "openpilot.selfdrive.ui.soundd", or_(driverview, kestrel_bench)),
   PythonProcess("locationd", "openpilot.selfdrive.locationd.locationd", only_onroad),
   NativeProcess("_pandad", "openpilot/selfdrive/pandad", ["./pandad"], always_run, enabled=False),
   PythonProcess("calibrationd", "openpilot.selfdrive.locationd.calibrationd", only_onroad),

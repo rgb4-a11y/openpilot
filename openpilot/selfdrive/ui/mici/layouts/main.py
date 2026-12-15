@@ -11,6 +11,7 @@ from openpilot.selfdrive.ui.body.layouts.onroad import BodyLayout
 from openpilot.system.ui.widgets import Widget
 from openpilot.system.ui.widgets.scroller import Scroller
 from openpilot.system.ui.lib.application import gui_app
+from openpilot.sunnypilot.kestrel.bookmark import BookmarkRelay
 
 if gui_app.sunnypilot_ui():
   from openpilot.selfdrive.ui.sunnypilot.mici.layouts.settings import SettingsLayoutSP as SettingsLayout
@@ -25,6 +26,8 @@ class MiciMainLayout(Scroller):
     super().__init__(snap_items=True, spacing=0, pad=0, scroll_indicator=False, edge_shadows=False)
 
     self._pm = messaging.PubMaster(['bookmarkButton', 'userBookmark'])
+    # Kestrel "mark that": presses the same bookmark as the swipe, on her request
+    self._kestrel_bookmarks = BookmarkRelay(self._on_bookmark_clicked)
 
     self._prev_onroad = False
     self._prev_standstill = False
@@ -93,6 +96,8 @@ class MiciMainLayout(Scroller):
     self._scroller.scroll_to(layout_x, smooth=True)
 
   def _handle_transitions(self):
+    self._kestrel_bookmarks.tick()
+
     # greet when getting in the car after it's been off for a while
     if ui_state.ignition != self._prev_ignition:
       self._prev_ignition = ui_state.ignition

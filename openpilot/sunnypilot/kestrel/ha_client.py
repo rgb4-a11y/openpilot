@@ -37,6 +37,7 @@ class HAClient:
     self.pipeline_id = pipeline_id or None
     self.timeout = timeout
     self._pipeline: dict | None = None
+    self.last_stt_engine: str | None = None   # what the last run's stt-start named (bench check reads it)
 
   # --- websocket plumbing ---------------------------------------------------
   def _connect(self) -> "websocket.WebSocket":
@@ -115,6 +116,7 @@ class HAClient:
       deadline = time.monotonic() + max_seconds + 15
       handler = None
       engine = None
+      self.last_stt_engine = None
       sending = True
       audio_deadline = time.monotonic() + max_seconds
       events = self._events(ws, 1, deadline)
@@ -125,6 +127,7 @@ class HAClient:
             handler = ev["data"]["runner_data"]["stt_binary_handler_id"]
           elif t == "stt-start":
             engine = (ev.get("data") or {}).get("engine")
+            self.last_stt_engine = engine
           elif t == "stt-vad-end":
             sending = False
           elif t == "stt-end":

@@ -172,3 +172,30 @@ bypass it.
 - Bluelink actions.
 - Anything on a Chestnut.
 - The Kestrel screen reskin (warm amber/rose, an animated round shape). That's next, separately.
+
+## Added 2026-12-14: bench mode, "mark that", "why did it let go"
+
+None of these widen what the car will take. Requirement 1 gains one exception: a **bookmark**, which
+only tells loggerd to keep the segment and shows "Bookmark Saved".
+
+- **Bench check** (`sunnypilot/kestrel/check.py`, over SSH): params, HA sign-in, the pinned pipeline,
+  **what `stt-start` names as its engine** (settles the open question above), her TTS voice, the wake
+  word. `--say` also plays her voice. Exits 1 on any FAIL; never prints the token.
+- **Bench mode** (`KestrelBench`, cleared on reboot): with the car off, manager runs kestreld, micd and
+  soundd (`kestrel_bench` in process_config). She says "Bench mode. Say hey Kestrel." Speed and
+  following distance are refused while parked. kestreld turns it off after 30 min or when the car starts.
+- **"Mark that"** (`bookmark.py`, `speech.parse_mark`; off switch `KestrelMarkEnabled`): the UI owns the
+  userBookmark publisher, so kestreld writes `KestrelBookmarkRequest` and `BookmarkRelay`, ticked from the
+  mici main layout at 4 Hz, presses the same bookmark as the swipe (fresh < 3 s, once per id) and acks.
+  kestreld appends a line to `/data/media/0/kestrel/marks.jsonl`: Eastern time, segment, his note
+  ("mark that, it was twitchy"), mph, steering/engaged, last alert. Also `cloudlog.event("kestrel_mark")`.
+- **"Why did it let go?" / "What was that?"** (`explain.py`, `speech.parse_explain`; off switch
+  `KestrelExplainEnabled`): kestreld keeps ten minutes of drops (carControl.latActive or
+  selfdriveState.enabled falling), alerts, onroadEvents/onroadEventsSP (non-conflated, so a one-frame
+  reason is not missed) and wheel/brake/gas. The cause is the most serious event within 2 s before /
+  0.5 s after the drop, else his own input. If he took over, the car's complaint just before is named
+  too ("because you turned the wheel, right after the turn needed more steering than the car lets it
+  use"). Read-only.
+- Both are only parsed from the first thing said after the wake word, like the car commands.
+- Tests: `tests/test_kestrel_drive.py` (89 new; 213 total pass on Windows Python with capnp stubbed).
+  Not yet run on the device: the UI hook, process conditions, capnp field reads in `Kestrel.feed`.
