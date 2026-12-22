@@ -439,3 +439,43 @@ class TestFixWav:
   def test_not_wav_passthrough(self):
     from openpilot.sunnypilot.kestrel.ha_client import fix_wav
     assert fix_wav(b"ID3 mp3 data") == b"ID3 mp3 data"
+
+
+class TestMicGain:
+  """The comma 4 mic is ~40x quieter than the house mics (2026-12-21); Speaker Gate needs it boosted."""
+
+  @staticmethod
+  def pcm(amplitude: float, n: int = 1600) -> bytes:
+    import numpy as np
+    t = np.arange(n) / 16000
+    return (np.sin(2 * np.pi * 220 * t) * amplitude).astype(np.int16).tobytes()
+
+  @staticmethod
+  def level(pcm: bytes) -> tuple[float, float]:
+    import numpy as np
+    x = np.frombuffer(pcm, dtype=np.int16).astype(np.float32)
+    return float(np.sqrt((x ** 2).mean())), float(np.abs(x).max())
+
+  def get(self):
+    from openpilot.sunnypilot.kestrel.kestreld import MicGain
+    return MicGain()
+
+  def test_quiet_speech_boosted_to_house_level(self):
+    rms, _ = self.level(self.get().apply(self.pcm(100)))  # comma speech: rms ~70
+    assert 2000 < rms < 4000
+
+  def test_loud_chunk_never_clips_and_gain_recovers(self):
+    g = self.get()
+    _, peak = self.level(g.apply(self.pcm(20000)))
+    assert peak <= 24001
+    assert g.gain < 2
+    for _ in range(200):
+      g.apply(self.pcm(100))
+    assert g.gain == 40.0
+
+  def test_reset_and_empty(self):
+    g = self.get()
+    g.apply(self.pcm(20000))
+    g.reset()
+    assert g.gain == 40.0
+    assert g.apply(b"") == b""
