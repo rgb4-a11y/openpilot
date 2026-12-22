@@ -16,8 +16,11 @@ import numpy as np
 
 from openpilot.common.params import Params
 
-KESTREL_GAIN = 0.9
-DUCK_GAIN = 0.25
+KESTREL_GAIN = 1.0
+DUCK_GAIN = 0.1        # clips are leveled up first, so under an alert she is as quiet as before
+TARGET_RMS = 0.32      # -10 dBFS; her TTS arrives near -18, too quiet to hear on the road (2026-12-22)
+MAX_BOOST = 4.0
+PEAK_LIMIT = 0.97
 MAX_SECONDS = 60.0     # never hold more than a minute of her voice in soundd
 
 
@@ -37,6 +40,26 @@ def load_wav_mono(path: str, out_rate: int) -> np.ndarray | None:
     n = int(len(data) * out_rate / rate)
     data = np.interp(np.linspace(0, len(data) - 1, n), np.arange(len(data)), data).astype(np.float32)
   return data
+
+
+def level_voice(x: np.ndarray, rate: int) -> np.ndarray:
+  """Make her voice loud: boost toward TARGET_RMS, with a look-ahead limiter so peaks never clip."""
+  if not len(x):
+    return x
+  loud = x[np.abs(x) > 0.01]
+  if not len(loud):
+    return x
+  gain = float(np.clip(TARGET_RMS / np.sqrt(np.mean(loud ** 2)), 1.0, MAX_BOOST))
+  block = max(1, rate // 200)   # 5 ms
+  n = -(-len(x) // block)
+  peaks = np.abs(np.pad(x, (0, n * block - len(x)))).reshape(n, block).max(1) * gain
+  g = np.minimum(1.0, PEAK_LIMIT / np.maximum(peaks, 1e-6))
+  # each block takes the lowest gain of its neighbours, so interpolating between centers never overshoots
+  p = np.pad(g, 1, mode="edge")
+  g = np.minimum(np.minimum(p[:-2], p[1:-1]), p[2:])
+  centers = (np.arange(n) + 0.5) * block
+  out = x * gain * np.interp(np.arange(len(x)), centers, g)
+  return np.clip(out, -PEAK_LIMIT, PEAK_LIMIT).astype(np.float32)
 
 
 class VoiceChannel:
@@ -62,6 +85,8 @@ class VoiceChannel:
       audio = None if req.get("stop") else load_wav_mono(str(req.get("path", "")), self.out_rate)
       if audio is None and not req.get("stop"):
         return
+      if audio is not None:
+        audio = level_voice(audio, self.out_rate)
       with self.lock:
         self.audio, self.pos = audio, 0
     except Exception:

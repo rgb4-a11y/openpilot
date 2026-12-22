@@ -14,7 +14,7 @@
 kestreld never touches the car. The only paths to the car are a set-speed request that card's
 voice_speed.evaluate accepts or refuses, and a following-distance request that selfdrived's
 voice_personality.evaluate accepts or refuses. A bookmark only keeps a log segment. If HA is unreachable
-she plays an offline tone and stops.
+she says so with a line kept on the comma (or an offline tone if she has none yet) and stops.
 
 Bench mode (KestrelBench, set over SSH): with the car off, manager runs kestreld, micd and soundd parked so
 the wake word, Speaker Gate and her voice can be tried in the garage. Car commands are refused while
@@ -37,7 +37,7 @@ from openpilot.cereal import messaging
 from openpilot.common.constants import CV
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
-from openpilot.sunnypilot.kestrel import bookmark, explain, speech
+from openpilot.sunnypilot.kestrel import bookmark, explain, phrases, speech
 from openpilot.sunnypilot.kestrel.gate import SpeakerGate
 from openpilot.sunnypilot.kestrel.ha_client import HAClient, HAError
 from openpilot.sunnypilot.kestrel import voice_personality as vp
@@ -79,6 +79,29 @@ EARCON_OFFLINE = tone([(520, 0.12), (390, 0.18)])
 EARCON_CANCEL = tone([(700, 0.06), (520, 0.08)])
 
 
+class HighPass:
+  """Cut road and idle rumble below ~100 Hz out of her audio, before the gain.
+
+  Over 80% of the energy in the first drive's clips was under 100 Hz (2026-12-22). It held MicGain down,
+  and Speaker Gate's silence trim found no speech at all in it (score exactly 0.00). Fed every chunk, also
+  while idle, so an utterance never starts on a filter transient. Adds 32 ms."""
+  TAPS = 1023
+
+  def __init__(self, cutoff_hz: float = 100.0):
+    n = np.arange(self.TAPS) - (self.TAPS - 1) / 2
+    h = -2 * cutoff_hz / SAMPLE_RATE * np.sinc(2 * cutoff_hz / SAMPLE_RATE * n) * np.hamming(self.TAPS)
+    h[(self.TAPS - 1) // 2] += 1
+    self.h = h.astype(np.float32)
+    self.tail = np.zeros(self.TAPS - 1, dtype=np.float32)
+
+  def apply(self, pcm: bytes) -> bytes:
+    x = np.concatenate([self.tail, np.frombuffer(pcm, dtype=np.int16).astype(np.float32)])
+    self.tail = x[-(self.TAPS - 1):]
+    if len(x) < self.TAPS:
+      return b""
+    return np.clip(np.rint(np.convolve(x, self.h, "valid")), -32768, 32767).astype(np.int16).tobytes()
+
+
 class MicGain:
   """Boost the comma mic before her audio goes to HA.
 
@@ -116,6 +139,7 @@ class Kestrel:
     self.mem = Params("/dev/shm/params") if platform.system() != "Darwin" else self.params
     self.state = "idle"
     self.audio_q: queue.Queue[bytes | None] | None = None
+    self.high_pass = HighPass()
     self.mic_gain = MicGain()
     self.need_wake_reset = False
     self.lock = threading.Lock()
@@ -143,6 +167,8 @@ class Kestrel:
     self.personality_enabled = bool(p.get("KestrelPersonalityEnabled", return_default=True))
     self.mark_enabled = bool(p.get("KestrelMarkEnabled", return_default=True))
     self.explain_enabled = bool(p.get("KestrelExplainEnabled", return_default=True))
+    self.phone_service = p.get("KestrelPhoneService") or ""
+    self.phone_audio = bool(p.get("KestrelPhoneAudio", return_default=True)) and bool(self.phone_service)
 
   # --- state + audio out ------------------------------------------------------
   def set_state(self, state: str) -> None:
@@ -186,6 +212,45 @@ class Kestrel:
       cloudlog.warning(f"kestrel tts failed: {e}")
       self.play(EARCON_OFFLINE)
 
+  def reply(self, text: str) -> None:
+    """An answer that needs nothing back: from the car's speakers via his phone if that is on, else the
+    comma. Confirm questions always use say(): the phone's delay would run into her listening for the yes."""
+    if not text:
+      return
+    if self.phone_audio:
+      try:
+        self.ha.speak_on_phone(self.phone_service, text)
+        self.set_state("speaking")
+        time.sleep(min(3.0 + len(text.split()) / 2.5, 45.0))  # a guess: the phone never says when it is done
+        return
+      except Exception as e:
+        cloudlog.warning(f"kestrel phone audio failed: {e}")
+    self.say(text)
+
+  def audio_turn(self, car: bool) -> None:
+    if car and not self.phone_service:
+      self.say("I don't know which phone to use yet.")
+      return
+    self.phone_audio = car
+    self.params.put_bool("KestrelPhoneAudio", car)
+    cloudlog.info(f"kestrel phone audio {'on' if car else 'off'}")
+    if car:
+      self.say("Trying the car speakers.")
+      self.reply("This is Kestrel, through your phone. To switch me back, say, use your own speaker.")
+    else:
+      self.say("Back on my own speaker.")
+
+  def play_problem(self, e: BaseException) -> None:
+    kind = phrases.problem(e)
+    wav = phrases.load(kind) if kind else None
+    if wav:
+      self.set_state("speaking")
+    self.play(wav or EARCON_OFFLINE)
+
+  def fetch_phrases(self) -> None:
+    while not phrases.fetch_missing(self.ha):
+      time.sleep(30)
+
   # --- listening ----------------------------------------------------------------
   def listen(self, seconds: float) -> str:
     """Open the mic for one utterance and return the raw (still tagged) transcript."""
@@ -223,6 +288,10 @@ class Kestrel:
           if kind is not None:
             self.explain_turn(kind)
             return
+          car_audio = speech.parse_audio(g.text)
+          if car_audio is not None:
+            self.audio_turn(car_audio)
+            return
 
         # Car commands only from the first thing said after the wake word (so a follow-up like
         # "set it to 70" about the thermostat stays a house command), and never with Speaker Gate off.
@@ -241,14 +310,14 @@ class Kestrel:
 
         reply = self.ha.converse(g.text, self.conversation_id)
         self.conversation_id = reply.conversation_id
-        self.say(reply.speech)
+        self.reply(reply.speech)
         if not reply.continue_conversation or follow_ups >= MAX_FOLLOW_UPS:
           return
         follow_ups += 1
     except (HAError, OSError, Exception) as e:
       cloudlog.warning(f"kestrel turn failed: {e}")
       try:
-        self.play(EARCON_OFFLINE)
+        self.play_problem(e)
       except Exception:
         pass
     finally:
@@ -308,7 +377,7 @@ class Kestrel:
     saved = bookmark.save_mark(mark)
     cloudlog.event("kestrel_mark", **mark)
     if mark["bookmark"]:
-      self.say("Marked, with your note." if cmd.note and saved else "Marked.")
+      self.reply("Marked, with your note." if cmd.note and saved else "Marked.")
     elif saved:
       self.say("I noted it, but the bookmark didn't take.")
     else:
@@ -317,7 +386,7 @@ class Kestrel:
   def explain_turn(self, kind: str) -> None:
     with self.lock:
       answer = self.drive.explain(time.monotonic(), kind)
-    self.say(answer)
+    self.reply(answer)
 
   def ask_car(self, req_key: str, ack_key: str, body: dict) -> dict | None:
     """Write a one-shot request for the car side to judge, and wait up to 1 s for its answer."""
@@ -388,6 +457,7 @@ class Kestrel:
     # every onroad event list, not just the latest, so a one-frame disable reason is never missed
     event_socks = [messaging.sub_sock(s, conflate=False) for s in ("onroadEvents", "onroadEventsSP")]
     self.set_state("idle")
+    threading.Thread(target=self.fetch_phrases, daemon=True).start()
     worker: threading.Thread | None = None
 
     self.onroad = not self.params.get_bool("IsOffroad")
@@ -419,10 +489,11 @@ class Kestrel:
 
       for m in msgs:
         pcm = bytes(m.rawAudioData.data)
+        clean = self.high_pass.apply(pcm)   # the wake word keeps the raw audio it was tuned on
         with self.lock:
           q = self.audio_q
         if q is not None:
-          q.put(self.mic_gain.apply(pcm))
+          q.put(self.mic_gain.apply(clean))
         elif self.state == "idle" and (worker is None or not worker.is_alive()):
           if wake.process(pcm):
             cloudlog.info("kestrel wake")

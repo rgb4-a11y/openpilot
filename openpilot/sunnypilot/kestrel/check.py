@@ -102,6 +102,12 @@ def main(argv=None) -> int:
   except Exception as e:
     r.line("FAIL", "TTS", str(e))
 
+  from openpilot.sunnypilot.kestrel import phrases
+  r.line("PASS" if phrases.fetch_missing(ha) else "WARN", "offline lines", phrases.PHRASE_DIR)
+  svc = p.get("KestrelPhoneService") or ""
+  r.line("PASS" if svc else "WARN", "car audio by phone",
+         f"phone set, {'on' if p.get_bool('KestrelPhoneAudio') else 'off'}" if svc else "KestrelPhoneService not set")
+
   # 6. wake word
   try:
     from openpilot.sunnypilot.kestrel.wakeword import WakeWord

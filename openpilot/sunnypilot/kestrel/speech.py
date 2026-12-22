@@ -207,3 +207,27 @@ def parse_explain(text: str) -> str | None:
     if re.search(pat, t):
       return kind
   return None
+
+
+# Where her replies play: the car's speakers (through his phone) or the comma's own.
+_CAR_AUDIO = r"(?:the\s+|my\s+)?(?:cars?|phones?)\s+(?:audio|speakers?|sound(?:\s+system)?|stereo)"
+_AUDIO_ON = [
+  rf"^(?:use|try|test)\s+{_CAR_AUDIO}\b",
+  rf"^(?:switch|change|go)\s+to\s+{_CAR_AUDIO}\b",
+  rf"^(?:talk|speak|play|answer|reply)\s+(?:to\s+me\s+)?(?:through|over|on|from)\s+{_CAR_AUDIO}\b",
+  rf"^turn\s+on\s+{_CAR_AUDIO}$",
+]
+_AUDIO_OFF = [
+  r"^(?:use|switch\s+to|go\s+back\s+to|switch\s+back\s+to)\s+(?:your\s+own|your|the\s+comma|the\s+commas|comma)\s+(?:speakers?|audio)\b",
+  rf"^(?:stop\s+using|dont\s+use|turn\s+off)\s+{_CAR_AUDIO}\b",
+]
+
+
+def parse_audio(text: str) -> bool | None:
+  """True: speak through the car, False: through the comma, None: not about that."""
+  t = _strip_address(normalize(text))
+  if any(re.search(p, t) for p in _AUDIO_OFF):
+    return False
+  if any(re.search(p, t) for p in _AUDIO_ON):
+    return True
+  return None

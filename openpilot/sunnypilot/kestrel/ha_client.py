@@ -175,6 +175,16 @@ class HAClient:
     finally:
       ws.close()
 
+  def speak_on_phone(self, service: str, text: str) -> None:
+    """Have Rich's Android phone say it, so it comes out of the car when the phone is connected to it.
+
+    The phone's own TTS voice, on its media stream (the app's default). HA answering 200 means it took
+    the message, not that the phone spoke."""
+    r = requests.post(f"{self.base}/api/services/notify/{service}", timeout=self.timeout,
+                      headers={"Authorization": f"Bearer {self.token}"},
+                      json={"message": "TTS", "data": {"tts_text": text, "ttl": 0, "priority": "high"}})
+    r.raise_for_status()
+
   def speak_wav(self, text: str) -> bytes:
     """Reply audio in Kestrel's own pipeline voice, as 16 kHz mono 16-bit WAV."""
     p = self.pipeline()
