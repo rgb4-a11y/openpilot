@@ -178,6 +178,8 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"KestrelBench", {PERSISTENT | CLEAR_ON_MANAGER_START, BOOL, "0"}},
     {"KestrelMarkEnabled", {PERSISTENT | BACKUP, BOOL, "1"}},
     {"KestrelExplainEnabled", {PERSISTENT | BACKUP, BOOL, "1"}},
+    {"KestrelPhoneAudio", {PERSISTENT | BACKUP, BOOL, "0"}},
+    {"KestrelPhoneService", {PERSISTENT | BACKUP, STRING}},
     {"KestrelBookmarkRequest", {CLEAR_ON_MANAGER_START, JSON}},
     {"KestrelBookmarkAck", {CLEAR_ON_MANAGER_START, JSON}},
     {"KestrelSpeedRequest", {CLEAR_ON_MANAGER_START | CLEAR_ON_ONROAD_TRANSITION, JSON}},

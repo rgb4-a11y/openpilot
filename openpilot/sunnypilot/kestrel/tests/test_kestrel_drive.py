@@ -377,6 +377,7 @@ def make_kestrel(heard, onroad=True):
   k.lock = threading.Lock()
   k.gate, k.ha = FakeGate(), FakeHA()
   k.conversation_id = None
+  k.phone_audio, k.phone_service = False, ""
   k.speed_enabled = k.personality_enabled = k.mark_enabled = k.explain_enabled = True
   k.onroad, k.engaged, k.lat_active, k.v_ego, k.v_cruise_kph, k.personality = onroad, True, True, 25.0, 100.0, 1
   k.wake_mono, k.wake_wall = 50.0, 1765737000.0

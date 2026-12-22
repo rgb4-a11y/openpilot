@@ -13,7 +13,7 @@ what keeps the second half from bypassing the gate.
 import re
 from dataclasses import dataclass
 
-DEFAULT_PATTERN = r"⟪\s*speaker\s*:\s*(?P<who>[^:⟫]+?)\s*(?::\s*[\d.]+)?\s*⟫"
+DEFAULT_PATTERN = r"⟪\s*speaker\s*:\s*(?P<who>[^:⟫]+?)\s*(?::\s*-?[\d.]+)?\s*⟫"
 DEFAULT_SPEAKERS = "rich"
 
 
@@ -33,6 +33,10 @@ class SpeakerGate:
   def check(self, transcript: str) -> GateResult:
     transcript = (transcript or "").strip()
     m = self.pattern.search(transcript)
+    if not m and self.enabled and ("⟪" in transcript or "⟫" in transcript):
+      # A marker we can't read is still a marker: never Rich. (2026-12-22: a score of -0.01 didn't match
+      # the pattern, so the marker itself was taken for his words.)
+      return GateResult(False, "unknown", "")
     if not m:
       # Speaker Gate passes Rich's words through untagged; anything else never reaches here as words.
       return GateResult(bool(transcript), "rich" if self.enabled else None, transcript)
