@@ -6,6 +6,7 @@
     -> gate check here (fails closed: not Rich = silence)
     -> speed command?  yes: confirm by voice, then ASK card via KestrelSpeedRequest
     -> following distance?  yes: confirm by voice, then ASK selfdrived via KestrelPersonalityRequest
+    -> "how fast am I going"?  answer from the car (read-only)
     -> "mark that"?  ASK the UI to press the bookmark (KestrelBookmarkRequest), note it in marks.jsonl
     -> "why did it let go" / "what was that"?  answer from her DriveLog of drops and alerts (read-only)
     -> anything else: Kestrel's conversation agent (lights, questions, anything)
@@ -149,6 +150,7 @@ class Kestrel:
     self.engaged = False
     self.personality: int | None = None   # selfdriveState.personality, None until first seen
     self.v_ego = 0.0
+    self.v_dash = 0.0   # what the dash shows, m/s
     self.lat_active = False
     self.onroad = False
     self.drive = explain.DriveLog()       # fed by the main loop, read by the turn thread under self.lock
@@ -261,6 +263,10 @@ class Kestrel:
     self.set_state("listening")
     try:
       return self.ha.transcribe(q, max_seconds=seconds, require_stt=SPEAKER_GATE_STT if self.gate.enabled else None)
+    except HAError as e:
+      if "stt-no-text-recognized" in str(e):
+        return ""   # he said nothing (usually no follow-up): stay quiet, no error tone
+      raise
     finally:
       with self.lock:
         self.audio_q = None
@@ -277,6 +283,10 @@ class Kestrel:
         cloudlog.info(f"kestrel heard speaker={g.speaker} allowed={g.allowed} text={g.text!r}")
         if not g.allowed or not g.text:
           return  # not Rich, or nothing said: complete silence, per his rule
+
+        if speech.parse_speed_question(g.text):   # read-only, so fine as a follow-up too
+          self.speed_question_turn()
+          return
 
         # Read-only car questions and marks, also only as the first thing said.
         if follow_ups == 0:
@@ -323,6 +333,18 @@ class Kestrel:
     finally:
       self.set_state("idle")
       self.need_wake_reset = True
+
+  def speed_question_turn(self) -> None:
+    if not self.onroad:
+      self.reply("The car's off.")
+      return
+    self.is_metric = self.params.get_bool("IsMetric")
+    to_unit = CV.MS_TO_KPH if self.is_metric else CV.MS_TO_MPH
+    v = round(self.v_dash * to_unit)
+    text = "You're stopped." if v < 1 else f"You're doing {speech.speakable_speed(v, self.is_metric)}."
+    if self.engaged and 0 < self.v_cruise_kph < 250:
+      text += f" Cruise is set to {round(self.v_cruise_kph / (1.0 if self.is_metric else CV.MPH_TO_KPH))}."
+    self.reply(text)
 
   def speed_turn(self, cmd: speech.SpeedCommand) -> None:
     self.is_metric = self.params.get_bool("IsMetric")  # can change between turns
@@ -510,6 +532,7 @@ class Kestrel:
           cs = sm["carState"]
           self.v_cruise_kph = cs.vCruise
           self.v_ego = cs.vEgo
+          self.v_dash = cs.vEgoCluster or cs.vEgo
           self.drive.driver(now, cs.steeringPressed, cs.brakePressed, cs.gasPressed)
         if sm.updated["carControl"]:
           self.lat_active = sm["carControl"].latActive

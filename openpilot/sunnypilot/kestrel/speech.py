@@ -51,11 +51,14 @@ class SpeedCommand:
   relative: bool      # True: change by value (sign included); False: set to value
 
 
-_SPEED_NOUN = r"(?:the\s+)?(?:set\s+speed|cruise(?:\s+control)?(?:\s+speed)?|speed|cruise\s+speed)"
+_SPEED_NOUN = r"(?:(?:the|my|our)\s+)?(?:current\s+)?(?:set\s+speed|cruise(?:\s+control)?(?:\s+speed)?|speed|cruise\s+speed)"
 _UNIT = r"(?:\s*(?:miles?\s+(?:an|per)\s+hour|mph|kilometers?\s+(?:an|per)\s+hour|kph|km\s*h))?"
 
 _ABSOLUTE = [
-  rf"\b(?:set|change|put|make)\s+{_SPEED_NOUN}\s+(?:to|at)\s+(?P<n>{_NUM}){_UNIT}\b",
+  rf"\b(?:set|change|put|make|turn|increase|raise|bump|decrease|lower|reduce|drop|bring|take)\s+{_SPEED_NOUN}\s+" +
+  rf"(?:(?:up|down|back)\s+)?(?:to|at)\s+(?P<n>{_NUM}){_UNIT}\b",
+  rf"\b(?:set|make)\s+{_SPEED_NOUN}\s+(?P<n>{_NUM}){_UNIT}\s*$",
+  rf"^(?:speed\s+up|slow\s+down|slow|go\s+faster|go\s+slower)\s+to\s+(?P<n>{_NUM}){_UNIT}\s*$",
   # anchored at the start, so "set the fan speed to 3" stays a house command
   rf"^{_SPEED_NOUN}\s+(?:to\s+)?(?P<n>{_NUM}){_UNIT}\s*$",
   rf"^(?:go|do|cruise\s+at)\s+(?P<n>{_NUM}){_UNIT}\s*$",
@@ -80,10 +83,28 @@ def parse_speed(text: str) -> SpeedCommand | None:
   return None
 
 
+# "How fast am I going?": answered on the comma from the car itself. Read-only.
+_NOW = r"(?:\s+(?:right\s+now|now|at|currently|at\s+the\s+moment))*"
+_ME = r"(?:am\s+i|are\s+we|im|were|i\s+am|we\s+are|is\s+the\s+car|the\s+car\s+is)"
+_TELL = r"(?:(?:tell|show)\s+(?:me\s+)?|do\s+you\s+know\s+)?"
+_SPEED_ASK = [
+  rf"^{_TELL}how\s+fast\s+{_ME}(?:\s+(?:going|driving|moving|traveling|travelling))?{_NOW}$",
+  rf"^{_TELL}what\s+speed\s+{_ME}(?:\s+(?:going|doing|driving|at|traveling|travelling|set\s+(?:at|to|for)))?{_NOW}$",
+  rf"^{_TELL}(?:whats|what\s+is|what)\s+(?:my|our|the\s+cars)\s+(?:current\s+|cruise\s+|set\s+|cruising\s+)?speed(?:\s+is)?{_NOW}$",
+  rf"^(?:tell|show|read)\s+(?:me\s+)?(?:my|our)\s+(?:current\s+)?speed{_NOW}$",
+  rf"^(?:whats|what\s+is)\s+(?:the|my)\s+cruise(?:\s+control)?\s+(?:set\s+)?(?:at|to)$",
+]
+
+
+def parse_speed_question(text: str) -> bool:
+  t = _strip_address(normalize(text))
+  return any(re.search(p, t) for p in _SPEED_ASK)
+
+
 def _strip_address(t: str) -> str:
   # Strip a leading address ("kestrel", "hey kestrel", "k") left in the transcript.
   t = re.sub(r"^(?:hey\s+)?(?:kestrel|k)\s+", "", t)
-  t = re.sub(r"^(?:please|can you|could you|would you)\s+", "", t)
+  t = re.sub(r"^(?:(?:please|can you|could you|would you|will you)\s+)+", "", t)
   return re.sub(r"\s+please$", "", t)
 
 
