@@ -7,10 +7,12 @@ Instead it drives assist_pipeline/run directly, in two halves:
 then tts_get_url asks for the reply as 16 kHz mono WAV in the pipeline's own voice.
 Splitting the run is what lets the car catch speed commands before Kestrel sees them.
 """
+import io
 import json
 import queue
 import ssl
 import time
+import wave
 from dataclasses import dataclass
 
 import requests
@@ -189,4 +191,40 @@ class HAClient:
     url = path if path.startswith("http") else self.base + path
     a = requests.get(url, headers=headers, timeout=30)
     a.raise_for_status()
-    return a.content
+    return fix_wav(a.content)
+
+
+def fix_wav(raw: bytes) -> bytes:
+  """Give a WAV a header whose sizes match the bytes actually received.
+
+  HA's Kokoro TTS streams its WAV, so the RIFF and data sizes are placeholders (0xFFFFFFFF). Python's
+  wave module trusts them: the reply read as 37 hours long, kestreld slept that long and soundd refused
+  it as over a minute. Unknown layouts are returned unchanged."""
+  if len(raw) < 12 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
+    return raw
+  pos, fmt = 12, None
+  while pos + 8 <= len(raw):
+    cid, size = raw[pos:pos + 4], int.from_bytes(raw[pos + 4:pos + 8], "little")
+    body = pos + 8
+    if cid == b"fmt ":
+      fmt = raw[body:body + size]
+    elif cid == b"data":
+      if fmt is None or len(fmt) < 16 or int.from_bytes(fmt[0:2], "little") != 1:
+        return raw  # not plain PCM
+      channels = int.from_bytes(fmt[2:4], "little")
+      rate = int.from_bytes(fmt[4:8], "little")
+      width = int.from_bytes(fmt[14:16], "little") // 8
+      data = raw[body:body + size] if size < len(raw) - body else raw[body:]
+      frame = channels * width
+      if frame <= 0:
+        return raw
+      data = data[:len(data) - len(data) % frame]
+      out = io.BytesIO()
+      with wave.open(out, "wb") as w:
+        w.setnchannels(channels)
+        w.setsampwidth(width)
+        w.setframerate(rate)
+        w.writeframes(data)
+      return out.getvalue()
+    pos = body + size + (size & 1)
+  return raw
