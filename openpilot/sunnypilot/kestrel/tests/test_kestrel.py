@@ -402,3 +402,40 @@ class TestVoicePersonalityUpdate:
     o = self._vp({"id": "b", "personality": 2, "t": time.monotonic()})
     assert o.update(False, False) is None
     assert o.mem.acks[-1]["reason"] == "not_openpilot_long" and not o.mem.acks[-1]["ok"]
+
+
+class TestFixWav:
+  """HA's Kokoro streams its WAV with placeholder sizes (0xFFFFFFFF); seen on the comma 2026-12-21."""
+
+  @staticmethod
+  def streamed(pcm: bytes, rate=16000) -> bytes:
+    fmt = (1).to_bytes(2, "little") + (1).to_bytes(2, "little") + rate.to_bytes(4, "little") + \
+          (rate * 2).to_bytes(4, "little") + (2).to_bytes(2, "little") + (16).to_bytes(2, "little")
+    return b"RIFF" + b"\xff\xff\xff\xff" + b"WAVE" + b"fmt " + (16).to_bytes(4, "little") + fmt + \
+           b"data" + b"\xff\xff\xff\xff" + pcm
+
+  def test_streamed_header_gets_real_length(self):
+    import io
+    import wave
+    from openpilot.sunnypilot.kestrel.ha_client import fix_wav
+    pcm = b"\x01\x00" * 24000 + b"\x07"  # 1.5 s plus a stray half sample
+    raw = self.streamed(pcm)
+    with wave.open(io.BytesIO(raw)) as w:
+      assert w.getnframes() > 10 ** 9  # the bug: 37 hours
+    with wave.open(io.BytesIO(fix_wav(raw))) as w:
+      assert (w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes()) == (1, 2, 16000, 24000)
+      assert w.readframes(24000) == pcm[:-1]
+
+  def test_good_wav_unchanged_in_content(self):
+    import io
+    import wave
+    from openpilot.sunnypilot.kestrel.ha_client import fix_wav
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+      w.setnchannels(1); w.setsampwidth(2); w.setframerate(22050); w.writeframes(b"\x02\x00" * 100)
+    with wave.open(io.BytesIO(fix_wav(buf.getvalue()))) as w:
+      assert (w.getframerate(), w.getnframes()) == (22050, 100)
+
+  def test_not_wav_passthrough(self):
+    from openpilot.sunnypilot.kestrel.ha_client import fix_wav
+    assert fix_wav(b"ID3 mp3 data") == b"ID3 mp3 data"
