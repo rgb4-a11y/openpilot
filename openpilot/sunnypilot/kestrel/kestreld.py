@@ -79,6 +79,32 @@ EARCON_OFFLINE = tone([(520, 0.12), (390, 0.18)])
 EARCON_CANCEL = tone([(700, 0.06), (520, 0.08)])
 
 
+class MicGain:
+  """Boost the comma mic before her audio goes to HA.
+
+  The comma 4 mic arrives ~40x quieter than the house satellites (speech rms ~50-90 vs 2,000-3,700,
+  measured 2026-12-21), and Speaker Gate scored Rich 0.10-0.13 on it. The same clips boosted to rms
+  ~3,000 scored 0.53-0.57. Fixed gain with a limiter: a loud chunk drops the gain at once so nothing
+  clips; it creeps back up afterwards. Reset per utterance. The wake word keeps the raw audio."""
+  def __init__(self, gain: float = 40.0, ceiling: float = 24000.0, recover: float = 1.05):
+    self.max_gain, self.ceiling, self.recover = gain, ceiling, recover
+    self.gain = gain
+
+  def reset(self) -> None:
+    self.gain = self.max_gain
+
+  def apply(self, pcm: bytes) -> bytes:
+    x = np.frombuffer(pcm, dtype=np.int16).astype(np.float32)
+    if not len(x):
+      return pcm
+    peak = float(np.abs(x).max())
+    if peak * self.gain > self.ceiling:
+      self.gain = max(1.0, self.ceiling / peak)
+    else:
+      self.gain = min(self.max_gain, self.gain * self.recover)
+    return np.clip(x * self.gain, -32767, 32767).astype(np.int16).tobytes()
+
+
 def wav_seconds(wav: bytes) -> float:
   with wave.open(io.BytesIO(wav), "rb") as w:
     return w.getnframes() / float(w.getframerate())
@@ -90,6 +116,7 @@ class Kestrel:
     self.mem = Params("/dev/shm/params") if platform.system() != "Darwin" else self.params
     self.state = "idle"
     self.audio_q: queue.Queue[bytes | None] | None = None
+    self.mic_gain = MicGain()
     self.need_wake_reset = False
     self.lock = threading.Lock()
     self.conversation_id: str | None = None
@@ -164,6 +191,7 @@ class Kestrel:
     """Open the mic for one utterance and return the raw (still tagged) transcript."""
     q: queue.Queue[bytes | None] = queue.Queue()
     with self.lock:
+      self.mic_gain.reset()
       self.audio_q = q
     self.set_state("listening")
     try:
@@ -394,7 +422,7 @@ class Kestrel:
         with self.lock:
           q = self.audio_q
         if q is not None:
-          q.put(pcm)
+          q.put(self.mic_gain.apply(pcm))
         elif self.state == "idle" and (worker is None or not worker.is_alive()):
           if wake.process(pcm):
             cloudlog.info("kestrel wake")
