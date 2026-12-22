@@ -11,7 +11,7 @@ from openpilot.sunnypilot.kestrel.tests.test_kestrel_drive import make_kestrel  
 from openpilot.sunnypilot.kestrel import phrases
 from openpilot.sunnypilot.kestrel import voice_channel as vc
 from openpilot.sunnypilot.kestrel.gate import SpeakerGate
-from openpilot.sunnypilot.kestrel.speech import parse_audio, parse_explain, parse_mark, parse_personality, parse_speed
+from openpilot.sunnypilot.kestrel.speech import parse_audio, parse_explain, parse_mark, parse_personality, parse_speed, parse_speed_question
 
 
 @pytest.mark.parametrize("raw", [
@@ -151,3 +151,70 @@ def test_car_audio_without_a_phone():
   k, _ = make_kestrel(["use the car speakers"])
   k.turn()
   assert k.said == ["I don't know which phone to use yet."] and not k.phone_audio
+
+
+# Second drive, 2026-12-22 afternoon: "set my speed" went to the house, and she didn't know his speed.
+@pytest.mark.parametrize("text,value,relative", [
+  ("Set my speed to 55.", 55, False), ("Set my speed to 55 miles an hour.", 55, False),
+  ("set my cruise control to 60", 60, False), ("Can you please set my speed at fifty five?", 55, False),
+  ("set speed 45", 45, False), ("bump my speed up to 65", 65, False), ("lower my cruise to 40", 40, False),
+  ("slow down to 45", 45, False), ("speed up to 60 miles an hour", 60, False),
+  ("increase my speed by 5", 5, True), ("slow down by 5", -5, True),
+])
+def test_set_my_speed(text, value, relative):
+  c = parse_speed(text)
+  assert (c.value, c.relative) == (value, relative)
+  assert not parse_speed_question(text)
+
+
+@pytest.mark.parametrize("text", [
+  "Excellent. So are you able to set my speed and whatnot now?", "You're supposed to have the ability to set my speed on my cruise control.",
+  "set my fan speed to 3", "set the bedroom fan speed to 3", "turn the lights down to 40", "set my alarm to 7", "set my speed to the speed limit",
+])
+def test_still_not_speed(text):
+  assert parse_speed(text) is None and not parse_speed_question(text)
+
+
+@pytest.mark.parametrize("text", [
+  "What speed am I going?", "Can you tell me what speed I'm doing right now?", "Can you tell my current speed?",
+  "How fast am I going?", "what's my speed", "Hey Kestrel, how fast are we going right now", "tell me my speed", "what's my set speed",
+])
+def test_speed_question(text):
+  assert parse_speed_question(text) and parse_speed(text) is None
+
+
+@pytest.mark.parametrize("text", ["what's the speed limit here", "what's my internet speed", "how fast is the vacuum going",
+                                  "what's the wind speed", "what is my speed limit"])
+def test_not_speed_question(text):
+  assert not parse_speed_question(text)
+
+
+@pytest.mark.parametrize("v,engaged,cruise,onroad,want", [
+  (20.93, True, 80.5, True, "You're doing 47 miles an hour. Cruise is set to 50."),
+  (20.93, False, 80.5, True, "You're doing 47 miles an hour."), (0.0, True, 255.0, True, "You're stopped."),
+  (0.0, False, 255.0, False, "The car's off."),
+])
+def test_speed_answer(v, engaged, cruise, onroad, want):
+  k, _ = make_kestrel(["how fast am I going"], onroad=onroad)
+  k.v_dash, k.engaged, k.v_cruise_kph = v, engaged, cruise
+  k.params = types.SimpleNamespace(get_bool=lambda key: False)
+  k.turn()
+  assert k.said == [want] and k.ha.conversed == [] and k.asked == []
+
+
+def test_silence_is_quiet_but_real_errors_are_not():
+  k, kd = make_kestrel([])
+  del k.listen   # the real one
+  k.mic_gain, k.audio_q = kd.MicGain(), None
+
+  def fail(msg):
+    def f(*a, **kw):
+      raise kd.HAError(msg)
+    return f
+  k.ha.transcribe = fail("stt-no-text-recognized: No text recognized")
+  k.gate = SpeakerGate()
+  k.turn()
+  assert k.played == [kd.EARCON_WAKE] and k.said == []
+  k.ha.transcribe = fail("stt-stream-failed: x")
+  k.turn()
+  assert k.played[-1] == kd.EARCON_OFFLINE
