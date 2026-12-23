@@ -28,6 +28,7 @@ from websocket import (ABNF, WebSocket, WebSocketException, WebSocketTimeoutExce
                        create_connection, WebSocketConnectionClosedException)
 
 import openpilot.cereal.messaging as messaging
+from openpilot.sunnypilot.kestrel.remote import is_private
 from openpilot.sunnypilot.models.model_name import DEFAULT_MODEL, DEFAULT_BIG_MODEL
 from openpilot.sunnypilot.selfdrive.car.sync_sunnylink_params import update_car_list_param
 from openpilot.sunnypilot.sunnylink.api import SunnylinkApi
@@ -172,7 +173,7 @@ def toggleLogUpload(enabled: bool):
 @dispatcher.add_method
 def getParamsAllKeys() -> list[str]:
   keys: list[str] = [k.decode('utf-8') for k in Params().all_keys()]
-  return keys
+  return [k for k in keys if not is_private(k)]
 
 
 @dispatcher.add_method
@@ -201,7 +202,7 @@ def getParamsMetadata() -> str:
 @dispatcher.add_method(params_keys=list_of(PARAM_KEY), compression=boolean)
 def getParams(params_keys: list[str], compression: bool = False) -> str | dict[str, str]:
   params = Params()
-  available_keys: list[str] = [k.decode('utf-8') for k in Params().all_keys()]
+  available_keys: list[str] = getParamsAllKeys()  # without Kestrel's private settings
 
   try:
     zero_values: dict[int, bytes] = {
@@ -244,7 +245,7 @@ def getParams(params_keys: list[str], compression: bool = False) -> str | dict[s
 def saveParams(params_to_update: dict[str, str], compression: bool = False) -> None:
   for key, value in params_to_update.items():
     # disallow modifications to blocked parameters
-    if key in BLOCKED_PARAMS:
+    if key in BLOCKED_PARAMS or is_private(key):
       cloudlog.warning(f"sunnylinkd.saveParams.blocked: Attempted to modify blocked parameter '{key}'")
       continue
 
