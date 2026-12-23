@@ -42,7 +42,7 @@ from openpilot.sunnypilot.kestrel import bookmark, explain, phrases, speech
 from openpilot.sunnypilot.kestrel.gate import SpeakerGate
 from openpilot.sunnypilot.kestrel.ha_client import HAClient, HAError
 from openpilot.sunnypilot.kestrel import voice_personality as vp
-from openpilot.sunnypilot.kestrel.voice_speed import ACK_KEY, REQ_KEY, ABS_MAX_KPH, MAX_STEP_KPH
+from openpilot.sunnypilot.kestrel.voice_speed import ACK_KEY, REQ_KEY, ABS_MAX_KPH, MAX_STEP_KPH, REQUEST_MAX_AGE_S
 
 SAY_DIR = "/dev/shm" if platform.system() == "Linux" else "/tmp"
 SAMPLE_RATE = 16000
@@ -52,6 +52,8 @@ COMMAND_LISTEN_S = 10.0
 SPEAKER_GATE_STT = "stt.speaker_gate"   # the only STT whose untagged text means Rich
 BENCH_MAX_S = 30 * 60
 ONROAD_CHECK_S = 1.0
+ACK_WAIT_S = REQUEST_MAX_AGE_S + 0.5    # past this, the car side can only call a request stale
+RESTART_MAX_S = 60.0
 
 
 def tone(freqs: list[tuple[float, float]], gain: float = 0.35) -> bytes:
@@ -203,16 +205,22 @@ class Kestrel:
       except OSError:
         pass
 
-  def say(self, text: str) -> None:
+  def say(self, text: str) -> bool:
+    """Speak on the comma. True only if there was real audio to play, so a question that never came out
+    is never followed by listening for its yes."""
     if not text:
-      return
+      return False
     try:
       wav = self.ha.speak_wav(text)  # still "thinking" on screen while her voice is fetched
+      if wav_seconds(wav) < 0.1:
+        raise ValueError("her voice came back empty")
       self.set_state("speaking")
       self.play(wav)
+      return True
     except Exception as e:
       cloudlog.warning(f"kestrel tts failed: {e}")
       self.play(EARCON_OFFLINE)
+      return False
 
   def reply(self, text: str) -> None:
     """An answer that needs nothing back: from the car's speakers via his phone if that is on, else the
@@ -346,6 +354,16 @@ class Kestrel:
       text += f" Cruise is set to {round(self.v_cruise_kph / (1.0 if self.is_metric else CV.MPH_TO_KPH))}."
     self.reply(text)
 
+  def confirm(self, question: str, value: int | None = None) -> bool:
+    """Ask him, and return True only for a clear yes to a question he could hear."""
+    if not self.say(question):
+      return False   # he got the error tone instead of the question, so nothing he says now is an answer
+    answer = self.gate.check(self.listen(CONFIRM_LISTEN_S))
+    if answer.allowed and speech.parse_confirm(answer.text, value) is True:
+      return True
+    self.play(EARCON_CANCEL)
+    return False
+
   def speed_turn(self, cmd: speech.SpeedCommand) -> None:
     self.is_metric = self.params.get_bool("IsMetric")  # can change between turns
     to_kph = 1.0 if self.is_metric else CV.MPH_TO_KPH
@@ -365,10 +383,7 @@ class Kestrel:
       self.say(f"You're already set at {current}.")
       return
 
-    self.say(f"Set {target}?")
-    answer = self.gate.check(self.listen(CONFIRM_LISTEN_S))
-    if not answer.allowed or speech.parse_confirm(answer.text) is not True:
-      self.play(EARCON_CANCEL)
+    if not self.confirm(f"Set {target}?", target):
       return
 
     ack = self.ask_car(REQ_KEY, ACK_KEY, {"kph": target_kph})
@@ -411,14 +426,22 @@ class Kestrel:
     self.reply(answer)
 
   def ask_car(self, req_key: str, ack_key: str, body: dict) -> dict | None:
-    """Write a one-shot request for the car side to judge, and wait up to 1 s for its answer."""
+    """Write a one-shot request for the car side to judge, and wait for its answer.
+
+    The wait outlives the request: the car side refuses anything older than REQUEST_MAX_AGE_S, so once this
+    gives up, the change can no longer happen after she has said it didn't."""
     rid = uuid.uuid4().hex[:8]
     self.mem.put(req_key, {"id": rid, "t": time.monotonic(), **body})
-    for _ in range(20):
+    deadline = time.monotonic() + ACK_WAIT_S
+    while time.monotonic() < deadline:
       time.sleep(0.05)
       a = self.mem.get(ack_key)
       if a and a.get("id") == rid:
         return a
+    try:
+      self.mem.remove(req_key)
+    except Exception:
+      pass
     return None
 
   def op_long(self) -> bool:
@@ -452,10 +475,7 @@ class Kestrel:
       self.say(f"You're already on {name}.")
       return
 
-    self.say(f"Following distance {name}?")
-    answer = self.gate.check(self.listen(CONFIRM_LISTEN_S))
-    if not answer.allowed or speech.parse_confirm(answer.text) is not True:
-      self.play(EARCON_CANCEL)
+    if not self.confirm(f"Following distance {name}?"):
       return
 
     ack = self.ask_car(vp.REQ_KEY, vp.ACK_KEY, {"personality": target})
@@ -517,7 +537,13 @@ class Kestrel:
         if q is not None:
           q.put(self.mic_gain.apply(clean))
         elif self.state == "idle" and (worker is None or not worker.is_alive()):
-          if wake.process(pcm):
+          try:
+            woke = wake.process(pcm)
+          except Exception as e:   # one bad chunk must not take her down
+            cloudlog.warning(f"kestrel wake word failed on a chunk: {e}")
+            woke = False
+            self.need_wake_reset = True
+          if woke:
             cloudlog.info("kestrel wake")
             self.wake_mono, self.wake_wall = time.monotonic(), time.time()  # noqa: TID251 - wall clock for marks
             self.set_state("listening")
@@ -560,7 +586,19 @@ class Kestrel:
 
 
 def main():
-  Kestrel().run()
+  # Manager never restarts a process that exits, so she restarts herself. selfdrived also ignores kestreld
+  # (ignored_processes), so even a hard crash here can't disengage openpilot or block engaging.
+  backoff = 1.0
+  while True:
+    started = time.monotonic()
+    try:
+      Kestrel().run()
+    except Exception:
+      cloudlog.exception("kestreld crashed, restarting")
+    if time.monotonic() - started > RESTART_MAX_S:
+      backoff = 1.0
+    time.sleep(backoff)
+    backoff = min(backoff * 2, RESTART_MAX_S)
 
 
 if __name__ == "__main__":
