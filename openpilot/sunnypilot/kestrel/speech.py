@@ -66,7 +66,9 @@ _ABSOLUTE = [
 ]
 _RELATIVE = [
   (rf"\b(?:speed\s+up|go\s+faster|increase\s+{_SPEED_NOUN}|raise\s+{_SPEED_NOUN}|bump\s+(?:it\s+)?up)\s+(?:by\s+)?(?P<n>{_NUM}){_UNIT}\b", +1),
-  (rf"\b(?:slow\s+down|go\s+slower|decrease\s+{_SPEED_NOUN}|lower\s+{_SPEED_NOUN}|drop\s+(?:it\s+)?(?:down\s+)?)\s+(?:by\s+)?(?P<n>{_NUM}){_UNIT}\b", -1),
+  (rf"\b(?:slow\s+down|go\s+slower|decrease\s+{_SPEED_NOUN}|lower\s+{_SPEED_NOUN})\s+(?:by\s+)?(?P<n>{_NUM}){_UNIT}\b", -1),
+  # the whole sentence, so "how do I drop 20 pounds" stays a question for the house
+  (rf"^drop(?:\s+it|\s+{_SPEED_NOUN})?(?:\s+down)?\s+(?:by\s+)?(?P<n>{_NUM}){_UNIT}\s*$", -1),
 ]
 
 
@@ -155,24 +157,34 @@ def parse_personality(text: str) -> PersonalityCommand | None:
   return None
 
 
-_YES = {"yes", "yeah", "yep", "yup", "confirm", "confirmed", "correct", "affirmative", "sure",
-        "do it", "go ahead", "go for it", "thats right", "right", "ok", "okay"}
+# A yes has to be the whole answer. Matching it anywhere let "turn right up here", said to a passenger,
+# confirm a speed (2026-12-22). A bare "right" is out for the same reason: it is also a direction.
+_YES = (r"(?:yes|yeah|yep|yup|confirm(?:ed)?|correct|affirmative|sure|absolutely|definitely|of course|do it|do that|"
+        r"go ahead|go for it|thats right|thats correct|sounds good|ok|okay)")
+_YES_FILL = r"(?:please|thanks|thank you|kestrel|uh|um|set it|change it|make it)"
+_YES_ONLY = re.compile(rf"^(?:(?:uh|um)\s+)*{_YES}(?:\s+(?:{_YES}|{_YES_FILL}))*$")
+_YES_NUMBER = re.compile(rf"^(?P<yes>.+?)\s+(?:to\s+)?(?P<n>{_NUM}){_UNIT}$")
 # Any of these anywhere means no. Unclear also means no, so this list errs wide.
 _NO = {"no", "nope", "not", "cancel", "never mind", "nevermind", "stop", "dont", "do not", "negative",
        "wait", "hold on", "nah"}
 
 
-def parse_confirm(text: str) -> bool | None:
-  """True for yes, False for no, None when unclear. A 'no' anywhere wins over a 'yes'."""
+def parse_confirm(text: str, value: int | None = None) -> bool | None:
+  """True for yes, False for no, None when unclear. A 'no' anywhere wins over a 'yes'.
+
+  value: the number she asked about. "Yes, 70" is a yes only when that is the number."""
   t = normalize(text)
   if not t:
     return None
   padded = f" {t} "
   if any(f" {w} " in padded for w in _NO):
     return False
-  if any(f" {w} " in padded for w in _YES):
-    return True
-  return None
+  m = _YES_NUMBER.match(t)
+  if m:
+    if value is None or words_to_int(m.group("n")) != value:
+      return None
+    t = m.group("yes")
+  return True if _YES_ONLY.match(t) else None
 
 
 def speakable_speed(value: int, metric: bool) -> str:
