@@ -175,6 +175,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"KestrelSpeedEnabled", {PERSISTENT | BACKUP, BOOL, "1"}},
     {"KestrelPersonalityEnabled", {PERSISTENT | BACKUP, BOOL, "1"}},
     {"KestrelSkin", {PERSISTENT | BACKUP, BOOL, "1"}},
+    {"KestrelKitt", {PERSISTENT | BACKUP, BOOL, "1"}},
     {"KestrelBench", {PERSISTENT | CLEAR_ON_MANAGER_START, BOOL, "0"}},
     {"KestrelMarkEnabled", {PERSISTENT | BACKUP, BOOL, "1"}},
     {"KestrelExplainEnabled", {PERSISTENT | BACKUP, BOOL, "1"}},
