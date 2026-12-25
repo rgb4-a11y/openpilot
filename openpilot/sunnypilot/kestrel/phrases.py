@@ -1,13 +1,15 @@
-"""Her voice for when she can't reach home: a few lines fetched while online and kept on the comma."""
+"""Her voice for when she can't reach home or can't wait for it: a few lines fetched while online and kept on the comma."""
 import os
 import ssl
 
 from openpilot.common.swaglog import cloudlog
+from openpilot.sunnypilot.kestrel import callouts
 
 PHRASE_DIR = "/data/media/0/kestrel/phrases"
 LINES = {
   "offline": "I'm not online yet. Try me again in a minute.",
   "clock": "My clock isn't set yet. Try me again in a minute.",
+  **callouts.LINES,   # said the moment they happen, so they can't wait for the network either
 }
 
 
