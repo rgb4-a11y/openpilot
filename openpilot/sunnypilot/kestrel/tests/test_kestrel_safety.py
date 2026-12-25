@@ -220,6 +220,7 @@ def test_bad_wake_chunk_does_not_stop_her(monkeypatch):
     drain_sock=drain, sub_sock=lambda *a, **kw: None, SubMaster=lambda s: types.SimpleNamespace(update=lambda t: None)))
   k = make_driving()
   k.state, k.audio_q, k.high_pass, k.mic_gain = "idle", None, kd.HighPass(), kd.MicGain()
+  k.callouts_enabled = True
   k.feed = lambda *a: None
   k.fetch_phrases = lambda: None
   with pytest.raises(KeyboardInterrupt):

@@ -137,11 +137,18 @@ class Soundd(QuietMode):
 
     return ret * self.current_volume
 
+  def alert_sounding(self) -> bool:
+    """For ducking Kestrel. A one-shot chime stays the current alert as long as its text shows, after its sound is over."""
+    alert = self.current_alert
+    if alert == AudibleAlert.none:
+      return False
+    return sound_list[alert][1] is None or self.current_sound_frame < len(self.loaded_sounds[alert]) * sound_list[alert][1]
+
   def callback(self, data_out: np.ndarray, frames: int, time, status) -> None:
     if status:
       cloudlog.warning(f"soundd stream over/underflow: {status}")
     alert = self.get_sound_data(frames)
-    voice = self.kestrel.mix(frames, alert_active=self.current_alert != AudibleAlert.none)
+    voice = self.kestrel.mix(frames, alert_active=self.alert_sounding())
     data_out[:frames, 0] = np.clip(alert + voice, -1.0, 1.0)
 
   def update_alert(self, new_alert):

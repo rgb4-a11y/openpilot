@@ -9,8 +9,11 @@
     -> "how fast am I going"?  answer from the car (read-only)
     -> "mark that"?  ASK the UI to press the bookmark (KestrelBookmarkRequest), note it in marks.jsonl
     -> "why did it let go" / "what was that"?  answer from her DriveLog of drops and alerts (read-only)
+    -> "how's the drive going"?  miles, time and share steered from her Trip (read-only)
     -> anything else: Kestrel's conversation agent (lights, questions, anything)
     -> reply in her pipeline voice, mixed into soundd
+
+On her own she only speaks up through Callouts (callouts.py): never over an alarm, and only while idle.
 
 kestreld never touches the car. The only paths to the car are a set-speed request that card's
 voice_speed.evaluate accepts or refuses, and a following-distance request that selfdrived's
@@ -38,7 +41,7 @@ from openpilot.cereal import messaging
 from openpilot.common.constants import CV
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
-from openpilot.sunnypilot.kestrel import bookmark, explain, phrases, speech
+from openpilot.sunnypilot.kestrel import bookmark, callouts, explain, phrases, speech
 from openpilot.sunnypilot.kestrel.gate import SpeakerGate
 from openpilot.sunnypilot.kestrel.ha_client import HAClient, HAError
 from openpilot.sunnypilot.kestrel import voice_personality as vp
@@ -54,6 +57,8 @@ BENCH_MAX_S = 30 * 60
 ONROAD_CHECK_S = 1.0
 ACK_WAIT_S = REQUEST_MAX_AGE_S + 0.5    # past this, the car side can only call a request stale
 RESTART_MAX_S = 60.0
+# soundd repeats these until the alert clears
+LOOPING_SOUNDS = {"promptRepeat", "promptDistracted", "warningSoft", "warningImmediateSystem", "warningImmediateUser"}
 
 
 def tone(freqs: list[tuple[float, float]], gain: float = 0.35) -> bytes:
@@ -156,6 +161,8 @@ class Kestrel:
     self.lat_active = False
     self.onroad = False
     self.drive = explain.DriveLog()       # fed by the main loop, read by the turn thread under self.lock
+    self.callouts = callouts.Callouts()   # both fed and read by the main loop, trip also by the turn thread
+    self.trip = callouts.Trip()
     self.wake_mono = 0.0
     self.wake_wall = 0.0
     self.is_metric = self.params.get_bool("IsMetric")
@@ -171,6 +178,7 @@ class Kestrel:
     self.personality_enabled = bool(p.get("KestrelPersonalityEnabled", return_default=True))
     self.mark_enabled = bool(p.get("KestrelMarkEnabled", return_default=True))
     self.explain_enabled = bool(p.get("KestrelExplainEnabled", return_default=True))
+    self.callouts_enabled = bool(p.get("KestrelCallouts", return_default=True))
     self.phone_service = p.get("KestrelPhoneService") or ""
     self.phone_audio = bool(p.get("KestrelPhoneAudio", return_default=True)) and bool(self.phone_service)
 
@@ -296,6 +304,10 @@ class Kestrel:
           self.speed_question_turn()
           return
 
+        if self.onroad and speech.parse_trip(g.text):
+          self.trip_turn()
+          return
+
         # Read-only car questions and marks, also only as the first thing said.
         if follow_ups == 0:
           mcmd = speech.parse_mark(g.text) if self.mark_enabled else None
@@ -353,6 +365,25 @@ class Kestrel:
     if self.engaged and 0 < self.v_cruise_kph < 250:
       text += f" Cruise is set to {round(self.v_cruise_kph / (1.0 if self.is_metric else CV.MPH_TO_KPH))}."
     self.reply(text)
+
+  def trip_turn(self) -> None:
+    self.is_metric = self.params.get_bool("IsMetric")
+    with self.lock:
+      text = self.trip.summary(time.monotonic(), self.is_metric, self.callouts.alarms)
+    self.reply(text)
+
+  def call_out(self, c: callouts.Callout) -> None:
+    """Something she says on her own: always from the comma, and silent if it can't be said."""
+    try:
+      wav = phrases.load(c.line) if c.line else self.ha.speak_wav(c.text)
+      if wav and wav_seconds(wav) >= 0.1:
+        self.set_state("speaking")
+        self.play(wav)
+    except Exception as e:
+      cloudlog.warning(f"kestrel callout failed: {e}")
+    finally:
+      self.set_state("idle")
+      self.need_wake_reset = True
 
   def confirm(self, question: str, value: int | None = None) -> bool:
     """Ask him, and return True only for a clear yes to a question he could hear."""
@@ -496,8 +527,8 @@ class Kestrel:
     cloudlog.info(f"kestreld up, wake word '{wake.name}'")
     audio_sock = messaging.sub_sock("rawAudioData", conflate=False)
     sm = messaging.SubMaster(["carState", "selfdriveState", "carControl"])
-    # every onroad event list, not just the latest, so a one-frame disable reason is never missed
-    event_socks = [messaging.sub_sock(s, conflate=False) for s in ("onroadEvents", "onroadEventsSP")]
+    # every message, not just the latest: a disable reason or a green light can last a single frame
+    event_socks = [messaging.sub_sock(s, conflate=False) for s in ("onroadEvents", "onroadEventsSP", "longitudinalPlanSP")]
     self.set_state("idle")
     threading.Thread(target=self.fetch_phrases, daemon=True).start()
     worker: threading.Thread | None = None
@@ -528,6 +559,16 @@ class Kestrel:
       if self.need_wake_reset:
         wake.reset()
         self.need_wake_reset = False
+
+      if self.callouts_enabled and self.onroad:
+        free = self.state == "idle" and (worker is None or not worker.is_alive())
+        with self.lock:
+          c = self.callouts.next(now, free)
+        if c is not None:
+          cloudlog.info(f"kestrel callout: {c.text}")
+          self.state = "thinking"   # not listening for the wake word until she's done
+          worker = threading.Thread(target=self.call_out, args=(c,), daemon=True)
+          worker.start()
 
       for m in msgs:
         pcm = bytes(m.rawAudioData.data)
@@ -560,6 +601,7 @@ class Kestrel:
           self.v_ego = cs.vEgo
           self.v_dash = cs.vEgoCluster or cs.vEgo
           self.drive.driver(now, cs.steeringPressed, cs.brakePressed, cs.gasPressed)
+          self.trip.update(now, self.v_dash, self.lat_active)
         if sm.updated["carControl"]:
           self.lat_active = sm["carControl"].latActive
           self.drive.car(now, lat_active=self.lat_active)
@@ -569,8 +611,14 @@ class Kestrel:
           self.personality = ss.personality.raw
           self.drive.car(now, enabled=ss.enabled)
           self.drive.alert(now, ss.alertText1, ss.alertText2, ss.alertType)
+          self.callouts.alert(now, (ss.alertType or "").split("/")[0], str(ss.alertSound) in LOOPING_SOUNDS)
         for sock in event_socks:
           for m in messaging.drain_sock(sock):
+            if m.which() == "longitudinalPlanSP":
+              e2e = m.longitudinalPlanSP.e2eAlerts   # only ever set with GreenLightAlert / LeadDepartAlert on
+              self.callouts.moment(now, "green_light", e2e.greenLightAlert)
+              self.callouts.moment(now, "lead_moving", e2e.leadDepartAlert)
+              continue
             evs = m.onroadEvents if m.which() == "onroadEvents" else m.onroadEventsSP.events
             self.drive.onroad_events(now, explain.from_capnp(evs))
     except Exception as e:
