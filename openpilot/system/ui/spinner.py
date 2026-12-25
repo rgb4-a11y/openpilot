@@ -7,6 +7,7 @@ from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.text import wrap_text
 from openpilot.system.ui.widgets import Widget
+from openpilot.selfdrive.ui.sunnypilot.mici.onroad.kestrel_kitt import LAMP_OFF, LAMP_RED, SWEEP_S, boot_kitt, draw_scanner
 
 # Constants
 if gui_app.big_ui():
@@ -40,6 +41,16 @@ class Spinner(Widget):
     self._rotation = 0.0
     self._progress: int | None = None
     self._wrapped_lines: list[str] = []
+    # Kestrel's boot screen: her name over the KITT scanner (comma 4 only)
+    self._kitt = not gui_app.big_ui() and boot_kitt()
+    self._kitt_phase = 0.0
+
+  def _render_kitt(self, center: rl.Vector2) -> None:
+    self._kitt_phase = (self._kitt_phase + min(rl.get_frame_time(), 0.2) / SWEEP_S["listening"]) % 2.0
+    name, size, spacing = "KESTREL", 52, 10
+    text_size = measure_text_cached(gui_app.font(), name, size, spacing)
+    rl.draw_text_ex(gui_app.font(), name, rl.Vector2(center.x - text_size.x / 2, center.y - 58), size, spacing, rl.WHITE)
+    draw_scanner(center.x - 200, center.y + 22, 400, 18, 18, self._kitt_phase)
 
   def set_text(self, text: str) -> None:
     if text.isdigit():
@@ -68,19 +79,25 @@ class Spinner(Widget):
     delta_time = rl.get_frame_time()
     self._rotation = (self._rotation + DEGREES_PER_SECOND * delta_time) % 360.0
 
-    # Draw rotating spinner and static comma logo
-    rl.draw_texture_pro(self._spinner_texture, rl.Rectangle(0, 0, TEXTURE_SIZE, TEXTURE_SIZE),
-                        rl.Rectangle(center.x, center.y, TEXTURE_SIZE, TEXTURE_SIZE),
-                        spinner_origin, self._rotation, rl.WHITE)
-    rl.draw_texture_v(self._comma_texture, comma_position, rl.WHITE)
+    if self._kitt:
+      try:
+        self._render_kitt(center)
+      except Exception:
+        self._kitt = False  # stock spinner from the next frame
+    else:
+      # Draw rotating spinner and static comma logo
+      rl.draw_texture_pro(self._spinner_texture, rl.Rectangle(0, 0, TEXTURE_SIZE, TEXTURE_SIZE),
+                          rl.Rectangle(center.x, center.y, TEXTURE_SIZE, TEXTURE_SIZE),
+                          spinner_origin, self._rotation, rl.WHITE)
+      rl.draw_texture_v(self._comma_texture, comma_position, rl.WHITE)
 
     # Display the progress bar or text based on user input
     if self._progress is not None:
       bar = rl.Rectangle(center.x - PROGRESS_BAR_WIDTH / 2.0, y_pos, PROGRESS_BAR_WIDTH, PROGRESS_BAR_HEIGHT)
-      rl.draw_rectangle_rounded(bar, 1, 10, DARKGRAY)
+      rl.draw_rectangle_rounded(bar, 1, 10, rl.Color(*LAMP_OFF, 255) if self._kitt else DARKGRAY)
 
       bar.width *= self._progress / 100.0
-      rl.draw_rectangle_rounded(bar, 1, 10, rl.WHITE)
+      rl.draw_rectangle_rounded(bar, 1, 10, rl.Color(*LAMP_RED, 255) if self._kitt else rl.WHITE)
     elif self._wrapped_lines:
       for i, line in enumerate(self._wrapped_lines):
         text_size = measure_text_cached(gui_app.font(), line, FONT_SIZE)

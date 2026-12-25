@@ -24,16 +24,21 @@ class FakeRl(types.ModuleType):
   def draw_ring(self, center, inner, outer, start, end, segments, color):
     self.calls.append(("ring", center, inner, color))
 
+  def draw_rectangle_rec(self, rect, color):
+    self.calls.append(("rect", rect, color))
+
 
 @pytest.fixture
 def orb(monkeypatch):
   rl = FakeRl()
   monkeypatch.setitem(sys.modules, "raylib_nb", rl)
-  sys.modules.pop("openpilot.selfdrive.ui.sunnypilot.mici.onroad.kestrel_orb", None)
+  for m in ("kestrel_orb", "kestrel_kitt"):
+    sys.modules.pop(f"openpilot.selfdrive.ui.sunnypilot.mici.onroad.{m}", None)
   kestrel_orb = importlib.import_module("openpilot.selfdrive.ui.sunnypilot.mici.onroad.kestrel_orb")  # fresh, bound to this fake
   kestrel_orb.rl_fake = rl
   yield kestrel_orb
-  sys.modules.pop("openpilot.selfdrive.ui.sunnypilot.mici.onroad.kestrel_orb", None)
+  for m in ("kestrel_orb", "kestrel_kitt"):
+    sys.modules.pop(f"openpilot.selfdrive.ui.sunnypilot.mici.onroad.{m}", None)
 
 
 class FakeMem:
@@ -171,3 +176,99 @@ class TestColors:
     monkeypatch.setitem(sys.modules, "openpilot.common.params", stub)
     assert orb.kestrel_skin() is False
     assert orb.kestrel_voice() is False
+
+
+def kitt_module():
+  return sys.modules["openpilot.selfdrive.ui.sunnypilot.mici.onroad.kestrel_kitt"]
+
+
+class TestKitt:
+  RECT = Rectangle(72, 0, 464, 240)
+
+  @pytest.fixture
+  def drive(self, orb, monkeypatch):
+    """An overlay on a fake clock; run(state) plays it for a while and returns the last frame's draw calls."""
+    ov = orb.KestrelKittOverlay(skin=True, voice=True)
+    ov.status._mem = FakeMem()
+    t = [1000.0]
+    monkeypatch.setattr(orb.time, "monotonic", lambda: t[0])
+
+    def run(state, frames=40, hidden=False):
+      for _ in range(frames):
+        t[0] += 0.05
+        ov.status._mem.value = {"state": state, "t": t[0]}
+        orb.rl_fake.calls.clear()
+        ov.render_onroad(self.RECT, hidden=hidden)
+      return list(orb.rl_fake.calls)
+    return ov, run
+
+  def test_scanner_listens_voice_box_speaks(self, drive):
+    ov, run = drive
+    assert run("listening") and ov.kitt.voice < 0.01
+    assert run("speaking") and ov.kitt.voice > 0.99
+
+  def test_nothing_while_idle_or_under_an_alert(self, drive):
+    _, run = drive
+    assert not run("idle")
+    for state in ("listening", "thinking", "speaking"):
+      assert run(state)
+      assert not run(state, frames=10, hidden=True)  # red must be gone within half a second of an alert
+
+  def test_stays_clear_of_set_speed_and_confidence_ball(self, drive):
+    _, run = drive
+    for state in ("listening", "thinking", "speaking"):
+      for _, r, _ in run(state):
+        assert r.x >= self.RECT.x + 140 and r.x + r.width <= self.RECT.x + self.RECT.width - 42
+        assert r.y >= 0 and r.y + r.height <= 70
+
+  def test_valid_colors(self, drive):
+    _, run = drive
+    for state in ("listening", "thinking", "speaking"):
+      for _, _, c in run(state):
+        assert all(0 <= v <= 255 and isinstance(v, int) for v in c)
+
+  def test_thinking_sweeps_faster(self, drive):
+    ov, run = drive
+    run("listening")
+    a = ov.kitt.phase
+    run("listening", frames=1)
+    slow = (ov.kitt.phase - a) % 2
+    run("thinking")
+    a = ov.kitt.phase
+    run("thinking", frames=1)
+    assert (ov.kitt.phase - a) % 2 > 1.5 * slow
+
+  def test_eye_goes_there_and_back(self, orb):
+    level = kitt_module().lamp_level
+    for phase, u in ((0.0, 0.0), (0.5, 0.5), (1.0, 1.0), (1.5, 0.5)):
+      assert level(u, phase) == pytest.approx(1.0)
+    assert level(0.3, 0.5) > level(0.1, 0.5)  # trail behind
+    assert level(0.7, 0.5) < 0.05  # dark ahead
+
+  def test_offroad_leaves_room_for_the_text(self, orb):
+    area = Rectangle(72, 0, 464, 240)
+    left = orb.KestrelKittOverlay(skin=True, voice=False).render_offroad_area(area)
+    assert orb.rl_fake.calls and 300 < left.width < area.width
+    for _, r, _ in orb.rl_fake.calls:
+      assert r.x >= area.x and r.x + r.width <= area.x + area.width and r.y + r.height <= area.height
+    assert orb.KestrelKittOverlay(skin=False, voice=True).render_offroad_area(area) == area
+
+  def test_never_raises(self, orb, monkeypatch):
+    ov = orb.KestrelKittOverlay(skin=True, voice=True)
+    monkeypatch.setattr(orb, "draw_scanner", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("draw")))
+    ov.render_onroad(self.RECT, hidden=False)
+    ov.render_offroad_area(self.RECT)
+
+  @pytest.mark.parametrize("skin, kitt, expected", [(True, True, "KestrelKittOverlay"), (True, False, "KestrelOrbOverlay"),
+                                                    (False, True, "KestrelOrbOverlay")])
+  def test_toggle(self, orb, monkeypatch, skin, kitt, expected):
+    flags = {"KestrelSkin": skin, "KestrelKitt": kitt, "KestrelEnabled": True}
+    monkeypatch.setattr(orb, "_param_bool", flags.get)
+    assert type(orb.kestrel_overlay()).__name__ == expected
+
+  def test_boot_flag_reads_files(self, orb, monkeypatch, tmp_path):
+    kitt = kitt_module()
+    monkeypatch.setattr(kitt, "PARAMS_DIR", str(tmp_path))
+    assert kitt.boot_kitt()  # nothing written yet: on
+    (tmp_path / "KestrelKitt").write_bytes(b"0")
+    assert not kitt.boot_kitt()

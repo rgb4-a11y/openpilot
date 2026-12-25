@@ -14,6 +14,8 @@ import time
 
 import raylib_nb as rl
 
+from openpilot.selfdrive.ui.sunnypilot.mici.onroad.kestrel_kitt import KittLook, draw_scanner, draw_voice_box, speech_level
+
 # Kestrel's palette
 AMBER = (255, 190, 96)
 ROSE = (240, 96, 146)
@@ -42,6 +44,11 @@ def kestrel_skin() -> bool:
 def kestrel_voice() -> bool:
   """KestrelEnabled: kestreld runs, so the onroad orb has states to show."""
   return _param_bool("KestrelEnabled")
+
+
+def kestrel_kitt() -> bool:
+  """KestrelKitt (default on): the KITT scanner and voice box instead of her orb. Needs KestrelSkin."""
+  return _param_bool("KestrelKitt")
 
 
 def engaged_color(stock: rl.Color, skin: bool) -> rl.Color:
@@ -187,3 +194,58 @@ class KestrelOrbOverlay:
       draw_orb(cx, cy, radius, self.look, now, 1.0)
     except Exception:
       pass
+
+  def render_offroad_area(self, area: rl.Rectangle) -> rl.Rectangle:
+    """Draws her resting look in the offroad screen and returns what is left for the text."""
+    if not self.skin:
+      return area
+    # the orb rests on the right; the text keeps the left
+    orb_r = min(area.height * 0.24, area.width * 0.14)
+    self.render_offroad(area.x + area.width - orb_r * 2.1, area.y + area.height * 0.55, orb_r)
+    return rl.Rectangle(area.x, area.y, area.width - orb_r * 3.6, area.height)
+
+
+class KestrelKittOverlay(KestrelOrbOverlay):
+  """The KITT look: scanner while she listens and thinks, voice box while she speaks."""
+  SCANNER = (132, 11, 11)  # width, height, lamps
+  SCANNER_TOP = 24
+  VOICE_BOX_H = 46
+  VOICE_BOX_TOP = 34
+
+  def __init__(self, skin: bool, voice: bool):
+    super().__init__(skin, voice)
+    self.kitt = KittLook()
+
+  def render_onroad(self, rect: rl.Rectangle, hidden: bool) -> None:
+    """Same rules as the orb: only while she is active, and alerts always win."""
+    try:
+      now = time.monotonic()
+      state = self.status.update(now)
+      active = state != "idle" and not hidden
+      alpha = self._fade(1.0 if active else 0.0, now, 0.08 if hidden else 0.15)
+      # keep the last look while fading out, so the voice box doesn't flash back to the scanner
+      self.kitt.update(state if state != "idle" else ("speaking" if self.kitt.voice > 0.5 else "listening"), now)
+      cx = rect.x + rect.width / 2
+      w, h, lamps = self.SCANNER
+      draw_scanner(cx - w / 2, rect.y + self.SCANNER_TOP - h / 2, w, h, lamps, self.kitt.phase, alpha * (1 - self.kitt.voice))
+      draw_voice_box(cx, rect.y + self.VOICE_BOX_TOP, self.VOICE_BOX_H, speech_level(now), alpha * self.kitt.voice)
+    except Exception:
+      pass
+
+  def render_offroad_area(self, area: rl.Rectangle) -> rl.Rectangle:
+    if not self.skin:
+      return area
+    try:
+      now = time.monotonic()
+      self.kitt.update("idle", now)
+      draw_scanner(area.x + 14, area.y + area.height - 38, area.width - 34, 16, 20, self.kitt.phase)
+      # at rest only the middle bars breathe
+      draw_voice_box(area.x + area.width - 76, area.y + 86, 124, 0.10 + 0.08 * math.sin(now * math.pi / 2))
+    except Exception:
+      pass
+    return rl.Rectangle(area.x, area.y, area.width - 140, area.height)
+
+
+def kestrel_overlay() -> KestrelOrbOverlay:
+  skin = kestrel_skin()
+  return (KestrelKittOverlay if skin and kestrel_kitt() else KestrelOrbOverlay)(skin, kestrel_voice())
