@@ -4,9 +4,10 @@ kestreld writes a 16 kHz mono 16-bit WAV to /dev/shm and posts KestrelSay {"id",
 params. soundd polls it and mixes the audio under its alerts. Safety alerts always win: while one
 is playing, Kestrel is ducked to DUCK_GAIN.
 
-soundd's stream runs at 48 kHz, so every clip is resampled to the stream rate when it is loaded (in
-the main loop, never in the audio callback). `mix` runs in the sounddevice callback thread and `poll`
-in soundd's main loop; the clip and its play position are swapped together under a lock.
+soundd's stream runs at 48 kHz, so every clip is leveled and resampled to the stream rate when it is loaded.
+That takes a quarter second for a long reply, so it has its own thread: soundd's main loop is what starts
+alarms, and it must never wait for her. `mix` runs in the sounddevice callback thread and `poll` in the main
+loop; the clip and its play position are swapped together under a lock.
 """
 import platform
 import threading
@@ -24,8 +25,10 @@ PEAK_LIMIT = 0.97
 MAX_SECONDS = 60.0     # never hold more than a minute of her voice in soundd
 
 
-def load_wav_mono(path: str, out_rate: int) -> np.ndarray | None:
-  """Read a mono 16-bit WAV and resample it to out_rate. None on anything unexpected."""
+def load_wav_mono(path: str, out_rate: int, level: bool = False) -> np.ndarray | None:
+  """Read a mono 16-bit WAV and resample it to out_rate. None on anything unexpected.
+
+  level: make it loud too. Done before resampling, on a third of the samples; interpolating never adds a peak."""
   try:
     with wave.open(path, "rb") as w:
       if w.getnchannels() != 1 or w.getsampwidth() != 2:
@@ -36,6 +39,8 @@ def load_wav_mono(path: str, out_rate: int) -> np.ndarray | None:
       data = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
   except Exception:
     return None
+  if level:
+    data = level_voice(data, rate)
   if rate != out_rate and len(data):
     n = int(len(data) * out_rate / rate)
     data = np.interp(np.linspace(0, len(data) - 1, n), np.arange(len(data)), data).astype(np.float32)
@@ -82,17 +87,34 @@ class VoiceChannel:
       if not isinstance(req, dict) or req.get("id") == self.last_id:
         return
       self.last_id = req.get("id")
-      audio = None if req.get("stop") else load_wav_mono(str(req.get("path", "")), self.out_rate)
-      if audio is None and not req.get("stop"):
-        return
-      if audio is not None:
-        audio = level_voice(audio, self.out_rate)
-      with self.lock:
-        self.audio, self.pos = audio, 0
+      if req.get("stop"):
+        with self.lock:
+          self.audio, self.pos = None, 0
+      else:
+        threading.Thread(target=self._load, args=(self.last_id, str(req.get("path", ""))), daemon=True).start()
     except Exception:
       return
 
+  def _load(self, rid, path: str) -> None:
+    try:
+      audio = load_wav_mono(path, self.out_rate, level=True)
+    except Exception:
+      return
+    if audio is None:
+      return
+    with self.lock:
+      if rid == self.last_id:   # not stopped or replaced meanwhile
+        self.audio, self.pos = audio, 0
+
   def mix(self, frames: int, alert_active: bool) -> np.ndarray:
+    """Audio callback only. Never raises: an error here would stop the stream the alarms use."""
+    try:
+      return self._mix(frames, alert_active)
+    except Exception:
+      self.audio = None
+      return np.zeros(frames, dtype=np.float32)
+
+  def _mix(self, frames: int, alert_active: bool) -> np.ndarray:
     out = np.zeros(frames, dtype=np.float32)
     with self.lock:
       audio, pos = self.audio, self.pos

@@ -17,6 +17,7 @@ CAUSE_AFTER_S = 0.5          # ...and this long after (selfdrived and carControl
 LEAD_UP_S = 4.0              # a car complaint this soon before his takeover is probably why he took over
 DRIVER_BEFORE_S = 1.0
 DRIVER_AFTER_S = 0.3
+DRIVER_EVERY_S = 0.5         # a held pedal or wheel is noted this often, so holding on never pushes older drops' causes out
 PREFER_CAR_CAUSE_S = 120.0   # "why did it let go" means the car's drop, not his own override after it
 
 # Events that never explain a drop on their own.
@@ -168,7 +169,8 @@ class DriveLog:
   drops: deque = field(default_factory=lambda: deque(maxlen=50))
   alerts: deque = field(default_factory=lambda: deque(maxlen=50))
   events: deque = field(default_factory=lambda: deque(maxlen=400))      # (t, name, rank)
-  inputs: deque = field(default_factory=lambda: deque(maxlen=400))      # (t, "steering" | "brake" | "gas")
+  inputs: deque = field(default_factory=lambda: deque(maxlen=4000))     # all three held for KEEP_S fit; (t, "steering" | "brake" | "gas")
+  _noted: dict = field(default_factory=dict)   # input -> when last kept
   _lat: bool | None = None
   _enabled: bool | None = None
   _alert_key: tuple = ()
@@ -194,7 +196,8 @@ class DriveLog:
 
   def driver(self, t: float, steering: bool, brake: bool, gas: bool) -> None:
     for name, on in (("steering", steering), ("brake", brake), ("gas", gas)):
-      if on:
+      if on and t - self._noted.get(name, -1e9) >= DRIVER_EVERY_S:
+        self._noted[name] = t
         self.inputs.append((t, name))
 
   def onroad_events(self, t: float, events) -> None:

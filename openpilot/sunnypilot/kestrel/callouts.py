@@ -46,6 +46,10 @@ class Callouts:
   _alarm_on: bool = False
   _alarm_end: float = 0.0
 
+  @property
+  def alarm_on(self) -> bool:
+    return self._alarm_on
+
   def moment(self, now: float, line: str, on: bool) -> None:
     """A moment worth a kept line. Only its start counts."""
     if on and line not in self._seen:
