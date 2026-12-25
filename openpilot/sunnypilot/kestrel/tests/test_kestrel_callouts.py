@@ -178,7 +178,7 @@ def test_main_loop_calls_out(monkeypatch, enabled, onroad, said):
   k.set_state = lambda s: setattr(k, "state", s)
   k.state, k.audio_q, k.callouts_enabled = "idle", None, enabled
   k.params = types.SimpleNamespace(get_bool=lambda key: key == "IsOffroad" and not onroad)
-  k.fetch_phrases = lambda: None
+  k.fetch_phrases, k.homecoming_enabled = lambda: None, False
   k.feed = lambda *a: k.callouts.moment(clock[0], "green_light", loops[0] == 5)
   with pytest.raises(KeyboardInterrupt):
     k.run()

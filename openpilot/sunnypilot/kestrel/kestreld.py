@@ -60,6 +60,8 @@ BENCH_MAX_S = 30 * 60
 ONROAD_CHECK_S = 1.0
 ACK_WAIT_S = REQUEST_MAX_AGE_S + 0.5    # past this, the car side can only call a request stale
 RESTART_MAX_S = 60.0
+MIC_WAIT_MS = 200                       # audio comes every 50 ms; without a mic the rest of her keeps going
+CALLOUT_FETCH_S = 6.0                   # her voice took longer than this: the moment has passed
 # soundd repeats these until the alert clears
 LOOPING_SOUNDS = {"promptRepeat", "promptDistracted", "warningSoft", "warningImmediateSystem", "warningImmediateUser"}
 
@@ -168,6 +170,7 @@ class Kestrel:
     self.trip = callouts.Trip()
     self.approach = homecoming.Approach(homecoming.load_home())
     self.gear: str | None = None
+    self.stopped = threading.Event()      # set when run() ends, so a restart leaves no old threads behind
     self.house_q: queue.Queue[str] = queue.Queue()   # "near" / "report", worked off by house_loop
     self.wake_mono = 0.0
     self.wake_wall = 0.0
@@ -273,8 +276,8 @@ class Kestrel:
     self.play(wav or EARCON_OFFLINE)
 
   def fetch_phrases(self) -> None:
-    while not phrases.fetch_missing(self.ha):
-      time.sleep(30)
+    while not self.stopped.is_set() and not phrases.fetch_missing(self.ha):
+      self.stopped.wait(30)
 
   # --- listening ----------------------------------------------------------------
   def listen(self, seconds: float) -> str:
@@ -382,7 +385,7 @@ class Kestrel:
   # --- coming home ------------------------------------------------------------------
   def fetch_home(self) -> None:
     """Home Assistant's home zone, kept on the comma so an approach works even if it can't be asked again."""
-    while True:
+    while not self.stopped.is_set():
       try:
         home = self.ha.home_position()
         homecoming.save_home(home)
@@ -391,12 +394,12 @@ class Kestrel:
         return
       except Exception as e:
         cloudlog.info(f"kestrel home zone not read yet: {type(e).__name__}")   # never the reply: it holds the address
-        time.sleep(30)
+        self.stopped.wait(30)
 
   def house_loop(self) -> None:
     """Its own thread: the house is told even while she's talking, and a slow network never holds up the car."""
     wait = 5.0
-    while True:
+    while not self.stopped.is_set():
       try:
         what = self.house_q.get(timeout=wait)
       except queue.Empty:
@@ -415,7 +418,9 @@ class Kestrel:
       cloudlog.info("kestrel told the house: almost home")
     except Exception as e:
       cloudlog.warning(f"kestrel couldn't tell the house: {type(e).__name__}")
-    c = callouts.Callout(text) if text else callouts.Callout(callouts.LINES["almost_home"], "almost_home")
+    kept = callouts.LINES["almost_home"]
+    # nothing to add: her kept line, so no second trip over the network
+    c = callouts.Callout(text) if text and text != kept else callouts.Callout(kept, "almost_home")
     with self.lock:
       self.callouts.news(time.monotonic(), c)
 
@@ -445,7 +450,11 @@ class Kestrel:
   def call_out(self, c: callouts.Callout) -> None:
     """Something she says on her own: always from the comma, and silent if it can't be said."""
     try:
+      asked = time.monotonic()
       wav = phrases.load(c.line) if c.line else self.ha.speak_wav(c.text)
+      if time.monotonic() - asked > CALLOUT_FETCH_S or self.callouts.alarm_on:
+        cloudlog.info("kestrel callout dropped: too late, or an alarm started")
+        return
       if wav and wav_seconds(wav) >= 0.1:
         self.set_state("speaking")
         self.play(wav)
@@ -595,7 +604,7 @@ class Kestrel:
     self.clean_say_files()
     wake = WakeWord()
     cloudlog.info(f"kestreld up, wake word '{wake.name}'")
-    audio_sock = messaging.sub_sock("rawAudioData", conflate=False)
+    audio_sock = messaging.sub_sock("rawAudioData", conflate=False, timeout=MIC_WAIT_MS)
     sm = messaging.SubMaster(["carState", "selfdriveState", "carControl", "gpsLocation", "gpsLocationExternal"])
     # every message, not just the latest: a disable reason or a green light can last a single frame
     event_socks = [messaging.sub_sock(s, conflate=False) for s in ("onroadEvents", "onroadEventsSP", "longitudinalPlanSP")]
@@ -726,10 +735,15 @@ def main():
   backoff = 1.0
   while True:
     started = time.monotonic()
+    k = None
     try:
-      Kestrel().run()
+      k = Kestrel()
+      k.run()
     except Exception:
       cloudlog.exception("kestreld crashed, restarting")
+    finally:
+      if k is not None:
+        k.stopped.set()
     if time.monotonic() - started > RESTART_MAX_S:
       backoff = 1.0
     time.sleep(backoff)

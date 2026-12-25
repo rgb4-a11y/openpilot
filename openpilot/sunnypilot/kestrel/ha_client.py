@@ -139,6 +139,7 @@ class HAClient:
           elif t == "run-end":
             return ""
         if handler is not None and sending:
+          ws.settimeout(self.timeout)   # a weak signal may take longer than the 50 ms used for listening
           # forward everything queued so far
           while True:
             try:
@@ -208,14 +209,15 @@ class HAClient:
     if p.get("tts_voice"):
       options["voice"] = p["tts_voice"]
     headers = {"Authorization": f"Bearer {self.token}"}
-    r = requests.post(f"{self.base}/api/tts_get_url", headers=headers, timeout=self.timeout,
-                      json={"engine_id": p["tts_engine"], "message": text,
-                            "language": p.get("tts_language"), "options": options})
-    r.raise_for_status()
-    path = r.json().get("path") or r.json()["url"]
-    url = path if path.startswith("http") else self.base + path
-    a = requests.get(url, headers=headers, timeout=30)
-    a.raise_for_status()
+    with requests.Session() as s:   # one connection for both requests: a TLS handshake less on the phone's signal
+      r = s.post(f"{self.base}/api/tts_get_url", headers=headers, timeout=self.timeout,
+                 json={"engine_id": p["tts_engine"], "message": text,
+                       "language": p.get("tts_language"), "options": options})
+      r.raise_for_status()
+      path = r.json().get("path") or r.json()["url"]
+      url = path if path.startswith("http") else self.base + path
+      a = s.get(url, headers=headers, timeout=30)
+      a.raise_for_status()
     return fix_wav(a.content)
 
 
