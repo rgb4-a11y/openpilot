@@ -1,5 +1,6 @@
 """Kestrel in the car: "mark that", "why did it let go" / "what was that", and bench mode routing."""
 import json
+import queue
 import sys
 import types
 
@@ -33,7 +34,7 @@ except Exception:
   pkg.messaging = sys.modules["openpilot.cereal.messaging"]
   sys.modules["openpilot.cereal"] = pkg
 
-from openpilot.sunnypilot.kestrel import bookmark, callouts, explain
+from openpilot.sunnypilot.kestrel import bookmark, callouts, explain, homecoming
 from openpilot.sunnypilot.kestrel.speech import (MarkCommand, parse_explain, parse_mark, parse_personality,
                                                  parse_speed)
 
@@ -385,6 +386,7 @@ def make_kestrel(heard, onroad=True):
   k.callouts, k.trip = callouts.Callouts(), callouts.Trip()
   k.is_metric, k.params = False, types.SimpleNamespace(get_bool=lambda key: False)
   k.said, k.played, k.asked = [], [], []
+  k.approach, k.gear, k.house_q, k.homecoming_enabled = homecoming.Approach(), None, queue.Queue(), True
   k.need_wake_reset = False
   heard = list(heard)
   k.listen = lambda s: heard.pop(0)
