@@ -2,6 +2,7 @@
 import json
 import queue
 import sys
+import threading
 import types
 
 import pytest
@@ -375,6 +376,8 @@ def make_kestrel(heard, onroad=True):
   from openpilot.sunnypilot.kestrel import kestreld
   import threading
   k = kestreld.Kestrel.__new__(kestreld.Kestrel)
+  k.stopped = threading.Event()
+  k.stopped.set()   # no background threads in tests
   k.lock = threading.Lock()
   k.gate, k.ha = FakeGate(), FakeHA()
   k.conversation_id = None

@@ -2,6 +2,8 @@
 import os
 import ssl
 
+from websocket import WebSocketConnectionClosedException, WebSocketTimeoutException
+
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.kestrel import callouts
 
@@ -17,6 +19,8 @@ def problem(e: BaseException) -> str | None:
   """Which line fits this failure, or None when it isn't a connection problem."""
   if isinstance(e, ssl.SSLCertVerificationError) and "not yet valid" in str(e):
     return "clock"   # just booted: the clock is still in the past, so HA's certificate looks too new
+  if isinstance(e, (WebSocketConnectionClosedException, WebSocketTimeoutException)):   # dropped or stalled mid-turn
+    return "offline"
   if isinstance(e, OSError):   # DNS, refused, timeouts, TLS, and everything requests raises
     return "offline"
   return None

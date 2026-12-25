@@ -181,6 +181,8 @@ def test_main_restarts_with_backoff(monkeypatch):
   runs, naps = [], []
 
   class Crashy:
+    stopped = types.SimpleNamespace(set=lambda: None)
+
     def run(self):
       runs.append(1)
       if len(runs) == 9:
