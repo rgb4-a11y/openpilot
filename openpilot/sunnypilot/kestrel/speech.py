@@ -242,6 +242,20 @@ def parse_explain(text: str) -> str | None:
   return None
 
 
+# "How's the drive going?" / "How far have we gone?": this drive so far. Read-only.
+_TRIP = [
+  r"^how\s+far\s+(?:have|did)\s+(?:we|i)\s+(?:gone|driven|come|traveled|travelled|go|drive)(?:\s+(?:so\s+far|yet))?$",
+  r"^how\s+long\s+have\s+(?:we|i)\s+been\s+(?:driving|on\s+the\s+road)$",
+  r"^(?:hows|how\s+is|how\s+was|how\s+has)\s+(?:the|this|my|our)\s+(?:trip|drive)(?:\s+(?:going|been|so\s+far|been\s+going))*$",
+  r"^(?:(?:give|tell)\s+me\s+)?(?:(?:the|a|my)\s+)?(?:trip|drive)\s+(?:status|report|stats|summary|info)$",
+]
+
+
+def parse_trip(text: str) -> bool:
+  t = _strip_address(normalize(text))
+  return any(re.search(p, t) for p in _TRIP)
+
+
 # Where her replies play: the car's speakers (through his phone) or the comma's own.
 _CAR_AUDIO = r"(?:the\s+|my\s+)?(?:cars?|phones?)\s+(?:audio|speakers?|sound(?:\s+system)?|stereo)"
 _AUDIO_ON = [
