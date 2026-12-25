@@ -15,6 +15,9 @@
 
 On her own she only speaks up through Callouts (callouts.py): never over an alarm, and only while idle.
 
+Under a mile from home she tells the house "almost home", and at Park she hands it the trip (homecoming.py).
+The car's position never leaves the comma.
+
 kestreld never touches the car. The only paths to the car are a set-speed request that card's
 voice_speed.evaluate accepts or refuses, and a following-distance request that selfdrived's
 voice_personality.evaluate accepts or refuses. A bookmark only keeps a log segment. If HA is unreachable
@@ -41,7 +44,7 @@ from openpilot.cereal import messaging
 from openpilot.common.constants import CV
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
-from openpilot.sunnypilot.kestrel import bookmark, callouts, explain, phrases, speech
+from openpilot.sunnypilot.kestrel import bookmark, callouts, explain, homecoming, phrases, speech
 from openpilot.sunnypilot.kestrel.gate import SpeakerGate
 from openpilot.sunnypilot.kestrel.ha_client import HAClient, HAError
 from openpilot.sunnypilot.kestrel import voice_personality as vp
@@ -163,6 +166,9 @@ class Kestrel:
     self.drive = explain.DriveLog()       # fed by the main loop, read by the turn thread under self.lock
     self.callouts = callouts.Callouts()   # both fed and read by the main loop, trip also by the turn thread
     self.trip = callouts.Trip()
+    self.approach = homecoming.Approach(homecoming.load_home())
+    self.gear: str | None = None
+    self.house_q: queue.Queue[str] = queue.Queue()   # "near" / "report", worked off by house_loop
     self.wake_mono = 0.0
     self.wake_wall = 0.0
     self.is_metric = self.params.get_bool("IsMetric")
@@ -179,6 +185,7 @@ class Kestrel:
     self.mark_enabled = bool(p.get("KestrelMarkEnabled", return_default=True))
     self.explain_enabled = bool(p.get("KestrelExplainEnabled", return_default=True))
     self.callouts_enabled = bool(p.get("KestrelCallouts", return_default=True))
+    self.homecoming_enabled = bool(p.get("KestrelHomecoming", return_default=True))
     self.phone_service = p.get("KestrelPhoneService") or ""
     self.phone_audio = bool(p.get("KestrelPhoneAudio", return_default=True)) and bool(self.phone_service)
 
@@ -372,6 +379,69 @@ class Kestrel:
       text = self.trip.summary(time.monotonic(), self.is_metric, self.callouts.alarms)
     self.reply(text)
 
+  # --- coming home ------------------------------------------------------------------
+  def fetch_home(self) -> None:
+    """Home Assistant's home zone, kept on the comma so an approach works even if it can't be asked again."""
+    while True:
+      try:
+        home = self.ha.home_position()
+        homecoming.save_home(home)
+        with self.lock:
+          self.approach.home = home
+        return
+      except Exception as e:
+        cloudlog.info(f"kestrel home zone not read yet: {type(e).__name__}")   # never the reply: it holds the address
+        time.sleep(30)
+
+  def house_loop(self) -> None:
+    """Its own thread: the house is told even while she's talking, and a slow network never holds up the car."""
+    wait = 5.0
+    while True:
+      try:
+        what = self.house_q.get(timeout=wait)
+      except queue.Empty:
+        self.send_report((0.0,))   # one the last power cut or a dead spot held back
+        wait = 30.0
+        continue
+      try:
+        self.almost_home() if what == "near" else self.report_drive()
+      except Exception as e:
+        cloudlog.warning(f"kestrel {what} failed: {type(e).__name__}")
+
+  def almost_home(self) -> None:
+    text = None
+    try:
+      text = homecoming.spoken(self.ha.run_script("kestrel_almost_home"))
+      cloudlog.info("kestrel told the house: almost home")
+    except Exception as e:
+      cloudlog.warning(f"kestrel couldn't tell the house: {type(e).__name__}")
+    c = callouts.Callout(text) if text else callouts.Callout(callouts.LINES["almost_home"], "almost_home")
+    with self.lock:
+      self.callouts.news(time.monotonic(), c)
+
+  def report_drive(self) -> None:
+    with self.lock:
+      if self.trip.meters < homecoming.REPORT_MIN_M:
+        return
+      report = self.trip.report(time.monotonic(), self.is_metric, self.callouts.alarms)
+    report["ended"] = int(time.time())  # noqa: TID251 - the house needs the wall clock
+    homecoming.save_report(report)
+    self.send_report((0.0, 1.0, 3.0))   # parked: the power can go within seconds, so the first try is at once
+
+  def send_report(self, waits: tuple[float, ...]) -> None:
+    for wait in waits:
+      time.sleep(wait)
+      report = homecoming.load_report()
+      if report is None:
+        return
+      try:
+        self.ha.run_script("kestrel_drive_report", report)
+        homecoming.clear_report(report)
+        cloudlog.info("kestrel handed over the drive")
+        return
+      except Exception as e:
+        cloudlog.warning(f"kestrel drive report not sent: {type(e).__name__}")
+
   def call_out(self, c: callouts.Callout) -> None:
     """Something she says on her own: always from the comma, and silent if it can't be said."""
     try:
@@ -526,11 +596,14 @@ class Kestrel:
     wake = WakeWord()
     cloudlog.info(f"kestreld up, wake word '{wake.name}'")
     audio_sock = messaging.sub_sock("rawAudioData", conflate=False)
-    sm = messaging.SubMaster(["carState", "selfdriveState", "carControl"])
+    sm = messaging.SubMaster(["carState", "selfdriveState", "carControl", "gpsLocation", "gpsLocationExternal"])
     # every message, not just the latest: a disable reason or a green light can last a single frame
     event_socks = [messaging.sub_sock(s, conflate=False) for s in ("onroadEvents", "onroadEventsSP", "longitudinalPlanSP")]
     self.set_state("idle")
     threading.Thread(target=self.fetch_phrases, daemon=True).start()
+    if self.homecoming_enabled:
+      threading.Thread(target=self.fetch_home, daemon=True).start()
+      threading.Thread(target=self.house_loop, daemon=True).start()
     worker: threading.Thread | None = None
 
     self.onroad = not self.params.get_bool("IsOffroad")
@@ -602,6 +675,10 @@ class Kestrel:
           self.v_dash = cs.vEgoCluster or cs.vEgo
           self.drive.driver(now, cs.steeringPressed, cs.brakePressed, cs.gasPressed)
           self.trip.update(now, self.v_dash, self.lat_active)
+          gear = str(cs.gearShifter)
+          if gear == "park" and self.gear not in (None, "park"):
+            self.tell_house("report")
+          self.gear = gear
         if sm.updated["carControl"]:
           self.lat_active = sm["carControl"].latActive
           self.drive.car(now, lat_active=self.lat_active)
@@ -612,6 +689,12 @@ class Kestrel:
           self.drive.car(now, enabled=ss.enabled)
           self.drive.alert(now, ss.alertText1, ss.alertText2, ss.alertType)
           self.callouts.alert(now, (ss.alertType or "").split("/")[0], str(ss.alertSound) in LOOPING_SOUNDS)
+        for name in ("gpsLocationExternal", "gpsLocation"):
+          if sm.updated[name] and sm[name].hasFix:
+            gps = sm[name]
+            what = self.approach.update(now, (gps.latitude, gps.longitude), gps.horizontalAccuracy)
+            if what is not None:
+              self.tell_house("near" if what == "near" else "report")   # again at Park, if the power lasts
         for sock in event_socks:
           for m in messaging.drain_sock(sock):
             if m.which() == "longitudinalPlanSP":
@@ -623,6 +706,10 @@ class Kestrel:
             self.drive.onroad_events(now, explain.from_capnp(evs))
     except Exception as e:
       cloudlog.warning(f"kestrel feed failed: {e}")
+
+  def tell_house(self, what: str) -> None:
+    if self.homecoming_enabled and self.onroad:
+      self.house_q.put(what)
 
   def bench_hello(self) -> None:
     try:

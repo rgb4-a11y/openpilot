@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from openpilot.sunnypilot.kestrel.explain import PLAIN
 
 LINES = {
+  "almost_home": "Almost home.",
   "green_light": "Light's green.",
   "lead_moving": "The car ahead is moving.",
   "blind_spot": "Car in your blind spot.",
@@ -18,6 +19,8 @@ LINES = {
 CHIME_S = 0.8                # let openpilot's chime finish first
 FRESH_S = 2.0                # older than this and the moment has passed
 COOLDOWN_S = {"green_light": 10.0, "lead_moving": 10.0, "blind_spot": 20.0}
+
+NEWS_FRESH_S = 30.0          # something from the house waits this long for a quiet moment
 
 ALARM_QUIET_S = 1.5          # the alarm has to stay off this long before she explains it
 ALARM_COOLDOWN_S = 300.0     # the same reason at most every five minutes
@@ -37,6 +40,7 @@ class Callouts:
   alarms: int = 0            # take-over alarms this drive
   _spoken: dict = field(default_factory=dict)
   _due: tuple | None = None  # (line, when seen)
+  _news: tuple | None = None # (callout, when it came)
   _seen: set = field(default_factory=set)
   _alarm: str | None = None  # event name of the alarm sounding, or just over
   _alarm_on: bool = False
@@ -58,6 +62,10 @@ class Callouts:
       self._due = None       # an alarm beats anything she was about to say
     elif self._alarm_on:
       self._alarm_on, self._alarm_end = False, now
+
+  def news(self, now: float, c: Callout) -> None:
+    """Word from the house. It waits its turn behind alarms and moments."""
+    self._news = (c, now)
 
   def _ready(self, now: float, key: str, cooldown: float) -> bool:
     if now - self._spoken.get(key, -1e9) < cooldown:
@@ -82,6 +90,13 @@ class Callouts:
       if free and name in PLAIN and name not in NO_REASON and self._ready(now, name, ALARM_COOLDOWN_S):
         why = PLAIN[name]
         return Callout(f"{why[0].upper()}{why[1:]}.")
+    if self._news is not None:
+      c, t = self._news
+      if now - t > NEWS_FRESH_S:
+        self._news = None
+      elif free and self._due is None and self._alarm is None:
+        self._news = None
+        return c
     return None
 
 
@@ -103,6 +118,14 @@ class Trip:
       self.meters += v * dt
       self.moving_s += dt
       self.steered_s += dt if steering else 0.0
+
+  def report(self, now: float, metric: bool, alarms: int) -> dict:
+    """The drive for the house: numbers and the sentence she'd say. Nothing about where."""
+    return {"summary": self.summary(now, metric, alarms),
+            "miles": round(self.meters / 1609.344, 1),
+            "minutes": 0 if self.start is None else max(1, round((now - self.start) / 60)),
+            "steered_percent": round(100 * self.steered_s / self.moving_s) if self.moving_s else 0,
+            "alarms": alarms}
 
   def summary(self, now: float, metric: bool, alarms: int) -> str:
     if self.start is None or self.meters < 160:

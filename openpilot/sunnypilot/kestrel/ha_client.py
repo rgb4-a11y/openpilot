@@ -175,6 +175,21 @@ class HAClient:
     finally:
       ws.close()
 
+  def run_script(self, name: str, data: dict | None = None) -> dict:
+    """Run one of the house's own scripts and return what it answers with."""
+    r = requests.post(f"{self.base}/api/services/script/{name}?return_response", timeout=self.timeout,
+                      headers={"Authorization": f"Bearer {self.token}"}, json=data or {})
+    r.raise_for_status()
+    out = r.json().get("service_response")
+    return out if isinstance(out, dict) else {}
+
+  def home_position(self) -> tuple[float, float]:
+    r = requests.get(f"{self.base}/api/states/zone.home", timeout=self.timeout,
+                     headers={"Authorization": f"Bearer {self.token}"})
+    r.raise_for_status()
+    a = r.json()["attributes"]
+    return float(a["latitude"]), float(a["longitude"])
+
   def speak_on_phone(self, service: str, text: str) -> None:
     """Have Rich's Android phone say it, so it comes out of the car when the phone is connected to it.
 
