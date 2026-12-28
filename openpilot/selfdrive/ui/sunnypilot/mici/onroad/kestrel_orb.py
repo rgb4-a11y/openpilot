@@ -1,4 +1,4 @@
-"""Kestrel's look on the comma 4 screen: her warm amber/rose orb and the colors of her reskin.
+"""Kestrel's look on the comma 4 screen: her amber/red orb and the colors of her reskin.
 
 The orb is drawn from plain filled circles and rings: the device UI renders on the CPU, so it stays a
 few small fills per frame. Everything here is display only and never raises into the UI.
@@ -14,14 +14,15 @@ import time
 
 import raylib_nb as rl
 
-from openpilot.selfdrive.ui.sunnypilot.mici.onroad.kestrel_kitt import KittLook, draw_scanner, draw_voice_box, speech_level
+from openpilot.selfdrive.ui.sunnypilot.mici.onroad.kestrel_kitt import LAMP_RED, KittLook, draw_scanner, draw_voice_box, speech_level
 
 # Kestrel's palette
 AMBER = (255, 190, 96)
-ROSE = (240, 96, 146)
-ROSE_DEEP = (122, 34, 78)
-# engaged color in the reskin (stock is green). Kept clear of alert orange (255, 115, 0) and critical red (255, 0, 21).
-ENGAGED_ROSE = (255, 128, 168)
+RED = LAMP_RED
+RED_DEEP = (96, 10, 8)
+# engaged color in the reskin (stock is green): the scanner's red, to go with the car's black and red. Rich asked for it
+# instead of the rose (2026-12-27), knowing red is close to a critical alert's: those bring their own box, words and sound.
+ENGAGED_RED = LAMP_RED
 
 STATES = ("idle", "listening", "thinking", "speaking")
 STATE_POLL_S = 0.1
@@ -52,7 +53,7 @@ def kestrel_kitt() -> bool:
 
 
 def engaged_color(stock: rl.Color, skin: bool) -> rl.Color:
-  return rl.Color(*ENGAGED_ROSE, stock.a) if skin else stock
+  return rl.Color(*ENGAGED_RED, stock.a) if skin else stock
 
 
 def _lerp(a: float, b: float, t: float) -> float:
@@ -96,12 +97,12 @@ def draw_orb(cx: float, cy: float, radius: float, look: OrbLook, now: float, alp
   r = radius * size * (1.0 + 0.035 * breath * (1 - talk) + 0.14 * speech * talk)
   center = rl.Vector2(cx, cy)
 
-  # glow: many faint rose halos, so they add up to a soft falloff instead of visible rings
+  # glow: many faint red halos, so they add up to a soft falloff instead of visible rings
   g = glow * (0.75 + 0.25 * breath)
   halos = 10
   for i in range(halos):
     t = i / (halos - 1)  # 0 = outermost
-    rl.draw_circle_v(center, r * (1.9 - 0.85 * t), _mix(ROSE_DEEP, ROSE, 0.35 + 0.65 * t, 0.06 * g * alpha))
+    rl.draw_circle_v(center, r * (1.9 - 0.85 * t), _mix(RED_DEEP, RED, 0.35 + 0.65 * t, 0.06 * g * alpha))
 
   # listening: two ripples going out
   if ripple > 0.01:
@@ -109,13 +110,13 @@ def draw_orb(cx: float, cy: float, radius: float, look: OrbLook, now: float, alp
       p = (now / 1.3 + k / 2) % 1.0
       rr = r * (1.05 + 0.9 * p)
       width = max(1.5, radius * 0.08)
-      rl.draw_ring(center, rr, rr + width, 0, 360, 48, _mix(ROSE, AMBER, 0.4, ripple * (1 - p) * 0.8 * alpha))
+      rl.draw_ring(center, rr, rr + width, 0, 360, 48, _mix(RED, AMBER, 0.4, ripple * (1 - p) * 0.8 * alpha))
 
-  # body: rose rim to amber heart, as stacked discs
+  # body: red rim to amber heart, as stacked discs
   layers = 14 if radius > 30 else 9
   for i in range(layers):
     t = i / (layers - 1)
-    rl.draw_circle_v(center, r * (1 - 0.85 * t), _mix(ROSE, AMBER, t ** 0.8, alpha))
+    rl.draw_circle_v(center, r * (1 - 0.85 * t), _mix(RED, AMBER, t ** 0.8, alpha))
 
   # thinking: a bright spark with a short tail circling inside her
   if spark > 0.01:
@@ -206,11 +207,11 @@ class KestrelOrbOverlay:
 
 
 class KestrelKittOverlay(KestrelOrbOverlay):
-  """The KITT look: scanner while she listens and thinks, voice box while she speaks."""
+  """The KITT look: scanner while she listens and thinks, a voice box as tall as the view while she speaks."""
   SCANNER = (132, 11, 11)  # width, height, lamps
   SCANNER_TOP = 24
-  VOICE_BOX_H = 46
-  VOICE_BOX_TOP = 34
+  VOICE_BOX_FILL = 0.84  # of the view's height; with its housing that is nearly all of it (Rich, 2026-12-27: as big as it can be)
+  CLEAR_LEFT, CLEAR_RIGHT = 140, 42  # the set speed and the confidence ball: the tall voice box sits between them
 
   def __init__(self, skin: bool, voice: bool):
     super().__init__(skin, voice)
@@ -228,7 +229,8 @@ class KestrelKittOverlay(KestrelOrbOverlay):
       cx = rect.x + rect.width / 2
       w, h, lamps = self.SCANNER
       draw_scanner(cx - w / 2, rect.y + self.SCANNER_TOP - h / 2, w, h, lamps, self.kitt.phase, alpha * (1 - self.kitt.voice))
-      draw_voice_box(cx, rect.y + self.VOICE_BOX_TOP, self.VOICE_BOX_H, speech_level(now), alpha * self.kitt.voice)
+      box_cx = rect.x + (self.CLEAR_LEFT + rect.width - self.CLEAR_RIGHT) / 2
+      draw_voice_box(box_cx, rect.y + rect.height / 2, rect.height * self.VOICE_BOX_FILL, speech_level(now), alpha * self.kitt.voice)
     except Exception:
       pass
 

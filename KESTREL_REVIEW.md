@@ -178,6 +178,8 @@ bypass it.
   blinker.
 - Bluelink actions.
 - Anything on a Chestnut.
+- Since 2026-12-27 car commands are also taken in follow-ups, not only the first thing said after the wake word (Rich: "if I'm talking there, I'm definitely in my car"). Speaker Gate still has to be on, and the same checks in card apply. What the comma doesn't recognise goes to the house with "[from the car] " in front.
+- Since 2026-12-27 engaged lane lines and the wheel are the KITT red (232, 28, 12), close to the critical alert red (Rich's choice). Alerts still hide Kestrel and keep their own box, words and sound.
 - The Kestrel screen reskin (warm amber/rose, an animated round shape). That's next, separately.
 
 ## Added 2026-12-14: bench mode, "mark that", "why did it let go"

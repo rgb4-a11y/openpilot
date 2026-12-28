@@ -57,6 +57,7 @@ OBJECT_QUIET_S = 2.5                    # after a car command: this long to star
 OBJECT_MAX_S = 8.0                      # and this long to finish it
 MAX_CORRECTIONS = 2
 UNHEARD = "unheard"
+IN_CAR = "[from the car] "              # tells her brain where he is; it strips this (titus function_app.CAR_TAG)
 COMMAND_LISTEN_S = 10.0
 SPEAKER_GATE_STT = "stt.speaker_gate"   # the only STT whose untagged text means Rich
 BENCH_MAX_S = 30 * 60
@@ -323,24 +324,23 @@ class Kestrel:
           self.trip_turn()
           return
 
-        # Read-only car questions and marks, also only as the first thing said.
-        if follow_ups == 0:
-          mcmd = speech.parse_mark(g.text) if self.mark_enabled else None
-          if mcmd is not None:
-            self.mark_turn(mcmd)
-            return
-          kind = speech.parse_explain(g.text) if self.explain_enabled else None
-          if kind is not None:
-            self.explain_turn(kind)
-            return
-          car_audio = speech.parse_audio(g.text)
-          if car_audio is not None:
-            self.audio_turn(car_audio)
-            return
+        # Whoever talks to the comma is in the car, so the car comes first in follow-ups too (Rich, 2026-12-27:
+        # "if I'm talking there, I'm definitely in my car"). Before, those went to the house, which said it
+        # couldn't set his speed.
+        mcmd = speech.parse_mark(g.text) if self.mark_enabled else None
+        if mcmd is not None:
+          self.mark_turn(mcmd)
+          return
+        kind = speech.parse_explain(g.text) if self.explain_enabled else None
+        if kind is not None and (follow_ups == 0 or kind != speech.EITHER):   # "what was that?" right after her answer is about it
+          self.explain_turn(kind)
+          return
+        car_audio = speech.parse_audio(g.text)
+        if car_audio is not None:
+          self.audio_turn(car_audio)
+          return
 
-        # Car commands only from the first thing said after the wake word (so a follow-up like
-        # "set it to 70" about the thermostat stays a house command), and never with Speaker Gate off.
-        car_ok = self.gate.enabled and follow_ups == 0
+        car_ok = self.gate.enabled   # never with Speaker Gate off
         cmd = speech.parse_speed(g.text) if car_ok and self.speed_enabled else None
         pcmd = speech.parse_personality(g.text) if car_ok and self.personality_enabled and cmd is None else None
         if (cmd is not None or pcmd is not None) and not self.onroad:
@@ -353,7 +353,7 @@ class Kestrel:
           self.personality_turn(pcmd)
           return
 
-        reply = self.ha.converse(g.text, self.conversation_id)
+        reply = self.ha.converse(IN_CAR + g.text, self.conversation_id)
         self.conversation_id = reply.conversation_id
         self.reply(reply.speech)
         if not reply.continue_conversation or follow_ups >= MAX_FOLLOW_UPS:

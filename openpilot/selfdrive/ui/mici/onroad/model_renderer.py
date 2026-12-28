@@ -29,7 +29,7 @@ LANE_LINE_COLORS = {
   UIStatus.ENGAGED: rl.Color(0, 255, 64, 255),
   **LANE_LINE_COLORS_SP,
 }
-# Kestrel reskin: engaged lane lines are her rose instead of green (KestrelSkin)
+# Kestrel reskin: engaged lane lines are KITT red instead of green (KestrelSkin)
 if kestrel_skin():
   LANE_LINE_COLORS = {**LANE_LINE_COLORS, **{s: engaged_color(LANE_LINE_COLORS[s], True)
                                              for s in (UIStatus.ENGAGED, UIStatus.LAT_ONLY, UIStatus.LONG_ONLY) if s in LANE_LINE_COLORS}}

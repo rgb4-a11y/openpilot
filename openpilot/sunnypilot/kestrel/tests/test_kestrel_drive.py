@@ -427,7 +427,30 @@ def test_turn_explain():
 def test_turn_house_still_goes_to_ha():
   k, _ = make_kestrel(["turn on the office lights"])
   k.turn()
-  assert k.ha.conversed == ["turn on the office lights"]
+  assert k.ha.conversed == ["[from the car] turn on the office lights"]
+
+
+@pytest.mark.parametrize("said,want", [
+  ("The speed set the speed to 50 miles an hour.", "SPEED SpeedCommand(value=50, relative=False)"),
+  ("set it to 70", "SPEED SpeedCommand(value=70, relative=False)"),
+  ("Back off a little bit.", "PERSONALITY PersonalityCommand(target=None, step=1)"),
+  ("why did it let go", "Nothing's let go in the last ten minutes."),
+])
+def test_car_commands_work_in_a_follow_up(said, want):
+  """2026-12-27, 4:08 PM: the second sentence went to the house, which said it can't set the car's speed."""
+  k, _ = make_kestrel(["Why didn't you set it to 50?", said])
+  asked = []
+  k.ha.converse = lambda text, cid: asked.append(text) or types.SimpleNamespace(speech="What?", conversation_id="c", continue_conversation=True)
+  k.turn()
+  assert asked == ["[from the car] Why didn't you set it to 50?"] and k.said == ["What?", want]
+
+
+def test_what_was_that_after_her_answer_is_about_her_answer():
+  k, _ = make_kestrel(["is the garage open", "what was that"])
+  asked = []
+  k.ha.converse = lambda text, cid: asked.append(text) or types.SimpleNamespace(speech="No.", conversation_id="c", continue_conversation=len(asked) < 2)
+  k.turn()
+  assert len(asked) == 2
 
 
 def test_turn_car_commands_refused_parked():

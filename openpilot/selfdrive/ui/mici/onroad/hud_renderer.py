@@ -25,7 +25,7 @@ SET_SPEED_PERSISTENCE = 2.5  # seconds
 WHEEL_SIZE = 52
 WHEEL_WHITE = rl.Color(255, 255, 255, 255)
 WHEEL_GREEN = rl.Color(0, 255, 64, 255)
-# Kestrel reskin: engaged is her rose instead of green (KestrelSkin)
+# Kestrel reskin: engaged is KITT red instead of green (KestrelSkin)
 WHEEL_GREEN = engaged_color(WHEEL_GREEN, kestrel_skin())
 WHEEL_ORANGE = rl.Color(255, 115, 0, 255)
 

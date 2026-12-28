@@ -156,15 +156,15 @@ class TestColors:
   def test_engaged_color(self, orb):
     stock = Color(0, 255, 64, 200)
     assert orb.engaged_color(stock, False) == stock
-    rose = orb.engaged_color(stock, True)
-    assert (rose.r, rose.g, rose.b, rose.a) == (*orb.ENGAGED_ROSE, 200)
+    red = orb.engaged_color(stock, True)
+    assert (red.r, red.g, red.b, red.a) == (*orb.ENGAGED_RED, 200)
 
-  def test_rose_is_clear_of_alert_colors(self, orb):
-    # engaged must never be mistaken for a prompt (orange) or critical (red) alert
+  def test_engaged_red_is_clear_of_prompt_colors(self, orb):
+    # still not the orange or yellow of a prompt. Close to critical red is Rich's choice (2026-12-27)
     def dist(a, b):
       return sum((x - y) ** 2 for x, y in zip(a, b, strict=True)) ** 0.5
-    for alert in ((255, 115, 0), (255, 0, 21), (255, 200, 0)):
-      assert dist(orb.ENGAGED_ROSE, alert) > 120
+    for alert in ((255, 115, 0), (255, 200, 0)):
+      assert dist(orb.ENGAGED_RED, alert) > 80
 
   def test_skin_flag_fails_off(self, orb, monkeypatch):
     stub = types.ModuleType("openpilot.common.params")
@@ -219,7 +219,12 @@ class TestKitt:
     for state in ("listening", "thinking", "speaking"):
       for _, r, _ in run(state):
         assert r.x >= self.RECT.x + 140 and r.x + r.width <= self.RECT.x + self.RECT.width - 42
-        assert r.y >= 0 and r.y + r.height <= 70
+        assert r.y >= 0 and r.y + r.height <= (70 if state != "speaking" else self.RECT.height)
+
+  def test_voice_box_fills_the_height(self, drive):
+    _, run = drive
+    housing = max((r for _, r, _ in run("speaking")), key=lambda r: r.height)
+    assert housing.height > 0.95 * self.RECT.height
 
   def test_valid_colors(self, drive):
     _, run = drive
