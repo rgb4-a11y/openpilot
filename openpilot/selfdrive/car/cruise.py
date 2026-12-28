@@ -61,7 +61,7 @@ class VCruiseHelper(VCruiseHelperSP):
         # the stock cruise by pressing its buttons (ICBM), which voice must never reach.
         buttons_active = bool(CS.buttonEvents) or any(t > 0 for t in self.button_timers.values())
         voice_kph = self.voice_speed.update(self.v_cruise_kph, self.v_cruise_min, _enabled, not self.CP.pcmCruise,
-                                            buttons_active)
+                                            buttons_active, is_metric)
         if voice_kph is not None:
           self.v_cruise_kph = voice_kph
         self.v_cruise_cluster_kph = self.v_cruise_kph

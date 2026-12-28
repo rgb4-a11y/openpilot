@@ -22,11 +22,16 @@ micd rawAudioData (16 kHz int16)
   -> HA websocket assist_pipeline/run, stt only, Kestrel pipeline (stt.speaker_gate)
   -> gate.py check on the comma
   -> speech.parse_speed?
-       yes: "Set 62?" -> listen -> gate -> parse_confirm -> memory param KestrelSpeedRequest
+       yes: "Okay, setting the speed to 62." -> memory param KestrelSpeedRequest
             -> card (VCruiseHelper) -> voice_speed.evaluate() accepts/refuses -> KestrelSpeedAck
+            -> card steps there, 5 mph a second, while kestreld listens (since 2026-12-27; before, she
+               asked and waited for a yes): silence or "yes" = carry on, "no" = back to the old speed
+               ("undo"), "no, 65" = go there instead, words Speaker Gate withheld or that make no
+               sense, or a dead mic or network = stop where it is ("hold")
   -> speech.parse_personality?   (added 2026-12-11)
-       yes: "Following distance relaxed?" -> listen -> gate -> parse_confirm -> KestrelPersonalityRequest
+       yes: "Okay, following distance relaxed." -> KestrelPersonalityRequest
             -> selfdrived (next to the distance button) -> voice_personality.evaluate() -> KestrelPersonalityAck
+            -> listen for a no or a correction, the same way
   -> neither: assist_pipeline/run intent only (text) -> reply text
   -> POST /api/tts_get_url (wav 16k mono) -> /dev/shm wav -> KestrelSay -> soundd mixes it in
 ```
@@ -42,8 +47,10 @@ bypass it.
    `LongitudinalPersonality`. Grep for anything else.
 2. **Every rule that decides whether speed changes lives in `voice_speed.evaluate`, in card.**
    Rules: openpilot longitudinal on its own set speed (non-PCM branch only), engaged, request under
-   3 s old and used once, target within [v_cruise_min, 85 mph], at most ±20 mph from the current set
-   speed, and refused on any frame where a cruise button is active. kestreld's own pre-checks are
+   3 s old and used once, target within [v_cruise_min, 85 mph], and refused on any frame where a cruise
+   button is active. There is no limit on the size of a change since 2026-12-27 (Rich's call): card
+   steps to the target 5 mph at a time, one step a second, and a cruise button, disengaging, or any
+   other change of the set speed ends the climb for good (`VoiceSpeed.climb`). kestreld's own pre-checks are
    only there for friendly speech. They are not the safety layer.
    Following distance works the same way: every rule lives in `voice_personality.evaluate`, in
    selfdrived. Rules: openpilot longitudinal (the distance button's own condition), request under 3 s

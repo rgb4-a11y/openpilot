@@ -90,7 +90,7 @@ def test_bad_fixes_and_no_home():
 
 
 @pytest.mark.parametrize("answer,text", [
-  ({"say": "Almost home. The robot is stuck."}, "Almost home. The robot is stuck."),
+  ({"say": "Almost home. The robot is stuck."}, "The robot is stuck."), ({"say": "Almost home."}, None),
   ({"say": "  "}, None), ({"say": 5}, None), ({}, None), (None, None), ({"say": "a\nb"}, "a b"),
 ])
 def test_spoken(answer, text):
@@ -98,7 +98,7 @@ def test_spoken(answer, text):
 
 
 def test_news_waits_for_quiet_then_goes_stale():
-  c = callouts.Callout("Almost home.", "almost_home")
+  c = callouts.Callout("The robot vacuum is stuck.")
   n = callouts.Callouts()
   n.news(0.0, c)
   n.alert(0.0, "steerSaturated", True)
@@ -145,14 +145,16 @@ def go(k, miles=10.0):
     k.trip.update(float(i), 25.0, True)
 
 
-def test_almost_home_speaks_the_houses_words_or_her_own(k):
+def test_almost_home_tells_the_house_and_only_speaks_news(k):
   k.ha = House({"say": "Almost home. Someone's in the carport."})
   k.almost_home()
   assert k.ha.calls == [("kestrel_almost_home", None)]   # no data at all, so no position
-  assert k.callouts._news[0] == callouts.Callout("Almost home. Someone's in the carport.")
-  k.ha = House(fail=1)
-  k.almost_home()
-  assert k.callouts._news[0] == callouts.Callout("Almost home.", "almost_home")
+  assert k.callouts._news[0] == callouts.Callout("Someone's in the carport.")
+  k.callouts = callouts.Callouts()
+  for house in (House({"say": "Almost home."}), House(fail=1)):
+    k.ha = house
+    k.almost_home()
+    assert len(house.calls) == 1 and k.callouts._news is None
 
 
 def test_report_carries_numbers_only(k):

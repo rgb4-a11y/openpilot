@@ -4,8 +4,8 @@
   mic (micd's rawAudioData) -> "Hey Kestrel" on device -> earcon
     -> Kestrel pipeline STT on Home Assistant (Speaker Gate withholds anyone but Rich)
     -> gate check here (fails closed: not Rich = silence)
-    -> speed command?  yes: confirm by voice, then ASK card via KestrelSpeedRequest
-    -> following distance?  yes: confirm by voice, then ASK selfdrived via KestrelPersonalityRequest
+    -> speed command?  yes: say it, ASK card via KestrelSpeedRequest, then listen for a no or a correction
+    -> following distance?  yes: the same, ASKing selfdrived via KestrelPersonalityRequest
     -> "how fast am I going"?  answer from the car (read-only)
     -> "mark that"?  ASK the UI to press the bookmark (KestrelBookmarkRequest), note it in marks.jsonl
     -> "why did it let go" / "what was that"?  answer from her DriveLog of drops and alerts (read-only)
@@ -48,12 +48,15 @@ from openpilot.sunnypilot.kestrel import bookmark, callouts, explain, homecoming
 from openpilot.sunnypilot.kestrel.gate import SpeakerGate
 from openpilot.sunnypilot.kestrel.ha_client import HAClient, HAError
 from openpilot.sunnypilot.kestrel import voice_personality as vp
-from openpilot.sunnypilot.kestrel.voice_speed import ACK_KEY, REQ_KEY, ABS_MAX_KPH, MAX_STEP_KPH, REQUEST_MAX_AGE_S
+from openpilot.sunnypilot.kestrel.voice_speed import ACK_KEY, REQ_KEY, ABS_MAX_KPH, REQUEST_MAX_AGE_S
 
 SAY_DIR = "/dev/shm" if platform.system() == "Linux" else "/tmp"
 SAMPLE_RATE = 16000
 MAX_FOLLOW_UPS = 2
-CONFIRM_LISTEN_S = 5.0
+OBJECT_QUIET_S = 2.5                    # after a car command: this long to start saying no
+OBJECT_MAX_S = 8.0                      # and this long to finish it
+MAX_CORRECTIONS = 2
+UNHEARD = "unheard"
 COMMAND_LISTEN_S = 10.0
 SPEAKER_GATE_STT = "stt.speaker_gate"   # the only STT whose untagged text means Rich
 BENCH_MAX_S = 30 * 60
@@ -89,7 +92,6 @@ def tone(freqs: list[tuple[float, float]], gain: float = 0.35) -> bytes:
 
 EARCON_WAKE = tone([(660, 0.07), (880, 0.09)])
 EARCON_OFFLINE = tone([(520, 0.12), (390, 0.18)])
-EARCON_CANCEL = tone([(700, 0.06), (520, 0.08)])
 
 
 class HighPass:
@@ -280,17 +282,20 @@ class Kestrel:
       self.stopped.wait(30)
 
   # --- listening ----------------------------------------------------------------
-  def listen(self, seconds: float) -> str:
-    """Open the mic for one utterance and return the raw (still tagged) transcript."""
+  def listen(self, seconds: float, quiet_s: float | None = None) -> str:
+    """Open the mic for one utterance and return the raw (still tagged) transcript. quiet_s: see transcribe."""
     q: queue.Queue[bytes | None] = queue.Queue()
     with self.lock:
       self.mic_gain.reset()
       self.audio_q = q
     self.set_state("listening")
     try:
-      return self.ha.transcribe(q, max_seconds=seconds, require_stt=SPEAKER_GATE_STT if self.gate.enabled else None)
+      return self.ha.transcribe(q, max_seconds=seconds, require_stt=SPEAKER_GATE_STT if self.gate.enabled else None,
+                                quiet_s=quiet_s)
     except HAError as e:
       if "stt-no-text-recognized" in str(e):
+        if quiet_s is not None and self.ha.sent_bytes < SAMPLE_RATE:   # under half a second of mic
+          raise HAError("no audio reached the speech engine") from e
         return ""   # he said nothing (usually no follow-up): stay quiet, no error tone
       raise
     finally:
@@ -412,17 +417,16 @@ class Kestrel:
         cloudlog.warning(f"kestrel {what} failed: {type(e).__name__}")
 
   def almost_home(self) -> None:
+    """Tell the house, for its lights. She only speaks if it has news: he knows he is almost home."""
     text = None
     try:
       text = homecoming.spoken(self.ha.run_script("kestrel_almost_home"))
       cloudlog.info("kestrel told the house: almost home")
     except Exception as e:
       cloudlog.warning(f"kestrel couldn't tell the house: {type(e).__name__}")
-    kept = callouts.LINES["almost_home"]
-    # nothing to add: her kept line, so no second trip over the network
-    c = callouts.Callout(text) if text and text != kept else callouts.Callout(kept, "almost_home")
-    with self.lock:
-      self.callouts.news(time.monotonic(), c)
+    if text:
+      with self.lock:
+        self.callouts.news(time.monotonic(), callouts.Callout(text))
 
   def report_drive(self) -> None:
     with self.lock:
@@ -464,46 +468,89 @@ class Kestrel:
       self.set_state("idle")
       self.need_wake_reset = True
 
-  def confirm(self, question: str, value: int | None = None) -> bool:
-    """Ask him, and return True only for a clear yes to a question he could hear."""
-    if not self.say(question):
-      return False   # he got the error tone instead of the question, so nothing he says now is an answer
-    answer = self.gate.check(self.listen(CONFIRM_LISTEN_S))
-    if answer.allowed and speech.parse_confirm(answer.text, value) is True:
-      return True
-    self.play(EARCON_CANCEL)
-    return False
+  def objection(self, judge):
+    """Listen while it happens. FINE for silence, else what judge makes of his words. UNHEARD: there were
+    words, but Speaker Gate didn't know the voice. It withholds them and misses some short ones of his, so
+    that may have been his no. Raises when the mic or the network can't show that he was silent."""
+    raw = self.listen(OBJECT_MAX_S, quiet_s=OBJECT_QUIET_S)
+    if not raw.strip():
+      cloudlog.info("kestrel no objection")
+      return speech.FINE
+    g = self.gate.check(raw)
+    cloudlog.info(f"kestrel after-word speaker={g.speaker} allowed={g.allowed} text={g.text!r}")
+    return judge(g.text) if g.allowed else UNHEARD
+
+  def set_mph(self, kph: float) -> int:
+    return round(kph / (1.0 if self.is_metric else CV.MPH_TO_KPH))
+
+  def speed_refused(self, ack: dict | None) -> None:
+    reason = (ack or {}).get("reason", "no_answer")
+    cloudlog.warning(f"kestrel speed refused: {reason}")
+    self.say({"not_engaged": "Cruise isn't engaged.", "driver_buttons": "You've got the buttons, I'll leave it.",
+              "driver_changed": "You've set it yourself, so I'll leave it.",
+              "stale": "That took too long, so I left it."}.get(reason, "I couldn't change it."))
 
   def speed_turn(self, cmd: speech.SpeedCommand) -> None:
+    """Say it, start it, and listen for a no while the car steps there."""
     self.is_metric = self.params.get_bool("IsMetric")  # can change between turns
     to_kph = 1.0 if self.is_metric else CV.MPH_TO_KPH
-    if not self.engaged or self.v_cruise_kph >= 250:
-      self.say("Cruise isn't engaged, so I can't set a speed.")
-      return
-    current = round(self.v_cruise_kph / to_kph)
-    target = current + cmd.value if cmd.relative else cmd.value
-    target_kph = target * to_kph
-    if target_kph > ABS_MAX_KPH:
-      self.say(f"That's above my limit of {speech.speakable_speed(round(ABS_MAX_KPH / to_kph), self.is_metric)}.")
-      return
-    if abs(target_kph - self.v_cruise_kph) > MAX_STEP_KPH + 0.05:
-      self.say(f"That's too big a jump from {current}. Twenty at a time.")
-      return
-    if target == current:
-      self.say(f"You're already set at {current}.")
-      return
+    before = None   # his set speed from before any of this, for "no"
+    for _ in range(MAX_CORRECTIONS + 1):
+      if not self.engaged or self.v_cruise_kph >= 250:
+        self.say("Cruise isn't engaged, so I can't set a speed.")
+        return
+      start = self.v_cruise_kph if before is None else before
+      target = self.set_mph(start) + cmd.value if cmd.relative else cmd.value
+      target_kph = target * to_kph
+      if target_kph > ABS_MAX_KPH:
+        self.hold_speed(before)
+        self.say(f"That's above my limit of {speech.speakable_speed(round(ABS_MAX_KPH / to_kph), self.is_metric)}.")
+        return
+      if before is None and target == self.set_mph(start):
+        self.say(f"You're already set at {target}.")
+        return
 
-    if not self.confirm(f"Set {target}?", target):
-      return
+      self.hold_speed(before)   # a correction: don't keep climbing to the wrong number while she talks
+      now_kph = self.v_cruise_kph
+      if not self.say(f"Okay, setting the speed to {target}."):
+        return   # he got the error tone instead of the number, so she doesn't touch it
+      if before is None and abs(self.v_cruise_kph - now_kph) > 0.05:
+        self.speed_refused({"reason": "driver_changed"})
+        return
+      ack = self.ask_car(REQ_KEY, ACK_KEY, {"kph": target_kph})
+      if not (ack and ack.get("ok")):
+        self.speed_refused(ack)
+        return
+      before = start
 
-    ack = self.ask_car(REQ_KEY, ACK_KEY, {"kph": target_kph})
-    if ack and ack.get("ok"):
-      self.say(f"{target}.")
-    else:
-      reason = (ack or {}).get("reason", "no_answer")
-      cloudlog.warning(f"kestrel speed refused: {reason}")
-      self.say({"not_engaged": "Cruise isn't engaged.", "driver_buttons": "You've got the buttons, I'll leave it.",
-                "stale": "That took too long, so I left it."}.get(reason, "I couldn't change it."))
+      try:
+        said = self.objection(lambda text, target=target, cmd=cmd: speech.parse_speed_objection(text, target, cmd))
+      except Exception:
+        self.hold_speed(before)   # she can't hear a no, so she doesn't go on
+        raise
+      if said == speech.FINE:
+        return
+      if said == speech.NO:
+        ack = self.ask_car(REQ_KEY, ACK_KEY, {"kph": before, "undo": True})
+        if ack and ack.get("ok"):
+          self.say(f"Okay, back to {self.set_mph(before)}.")
+        else:
+          self.speed_refused(ack)
+        return
+      if not isinstance(said, speech.SpeedCommand):
+        at = self.hold_speed(before)
+        self.say("I heard something, so I stopped." if at is None else f"I heard something, so I stopped at {self.set_mph(at)}.")
+        return
+      cmd = said
+    self.hold_speed(before)
+    self.say("I keep getting that wrong, so I stopped.")
+
+  def hold_speed(self, before: float | None) -> float | None:
+    """Stop stepping where it is. Returns the set speed it stopped at. Nothing to stop before her first request."""
+    if before is None:
+      return None
+    ack = self.ask_car(REQ_KEY, ACK_KEY, {"hold": True})
+    return ack.get("kph") if ack and ack.get("ok") else None
 
   def mark_turn(self, cmd: speech.MarkCommand) -> None:
     with self.lock:
@@ -580,23 +627,38 @@ class Kestrel:
       if target < vp.AGGRESSIVE:
         self.say("You're already at the shortest following distance.")
         return
-    name = vp.NAMES[target]
     if target == current:
-      self.say(f"You're already on {name}.")
+      self.say(f"You're already on {vp.NAMES[target]}.")
       return
 
-    if not self.confirm(f"Following distance {name}?"):
-      return
+    for _ in range(MAX_CORRECTIONS + 1):
+      if not self.say(f"Okay, following distance {vp.NAMES[target]}."):
+        return
+      if not self.ask_personality(target):
+        return
+      said = self.objection(lambda text, target=target: speech.parse_personality_objection(text, target))
+      if said == speech.FINE:
+        return
+      if isinstance(said, speech.PersonalityCommand):
+        base = current if current is not None else target
+        target = said.target if said.target is not None else min(max(base + said.step, vp.AGGRESSIVE), vp.RELAXED)
+        continue
+      break
+    if current is None or self.personality not in (None, target):   # nothing to go back to, or he used the button
+      self.say("I'll leave it there.")
+    elif self.ask_personality(current):
+      self.say(f"Okay, back to {vp.NAMES[current]}." if said == speech.NO else f"I heard something, so it's back on {vp.NAMES[current]}.")
 
+  def ask_personality(self, target: int) -> bool:
     ack = self.ask_car(vp.REQ_KEY, vp.ACK_KEY, {"personality": target})
     if ack and ack.get("ok"):
-      self.say(f"{name.capitalize()}.")
-    else:
-      reason = (ack or {}).get("reason", "no_answer")
-      cloudlog.warning(f"kestrel personality refused: {reason}")
-      self.say({"not_openpilot_long": "Following distance only works when openpilot is driving the speed.",
-                "driver_buttons": "You've got the distance button, I'll leave it.",
-                "stale": "That took too long, so I left it."}.get(reason, "I couldn't change it."))
+      return True
+    reason = (ack or {}).get("reason", "no_answer")
+    cloudlog.warning(f"kestrel personality refused: {reason}")
+    self.say({"not_openpilot_long": "Following distance only works when openpilot is driving the speed.",
+              "driver_buttons": "You've got the distance button, I'll leave it.",
+              "stale": "That took too long, so I left it."}.get(reason, "I couldn't change it."))
+    return False
 
   # --- main loop -------------------------------------------------------------------
   def run(self) -> None:
