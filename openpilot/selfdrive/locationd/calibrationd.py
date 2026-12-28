@@ -34,6 +34,9 @@ INPUTS_NEEDED = 5   # Minimum blocks needed for valid calibration
 INPUTS_WANTED = 50   # We want a little bit more than we need for stability
 MAX_ALLOWED_YAW_SPREAD = np.radians(2)
 MAX_ALLOWED_PITCH_SPREAD = np.radians(4)
+# rbpilot: one block of straight driving this far from the calibrated yaw means the device was moved in its mount.
+# Normal drives stay within ~0.5 deg. The spread check above can't see a move past YAW_LIMITS, its inputs are clipped.
+MOUNT_MOVED_YAW = np.radians(1)
 RPY_INIT = np.array([0.0,0.0,0.0])
 WIDE_FROM_DEVICE_EULER_INIT = np.array([0.0, 0.0, 0.0])
 HEIGHT_INIT = np.array([1.22])
@@ -121,6 +124,7 @@ class Calibrator:
 
     self.idx = 0
     self.block_idx = 0
+    self.raw_yaw = float(self.rpy[2])  # rbpilot: current block's yaw, not clipped
     self.v_ego = 0.0
 
     if smooth_from is None:
@@ -171,6 +175,12 @@ class Calibrator:
     if self.param_put and write_this_cycle:
       self.params.put("CalibrationParams", self.get_msg(True).to_bytes())
 
+  def mount_moved(self) -> bool:
+    # rbpilot: self.rpy is still the average without the block that just finished
+    if self.cal_status == log.ExtrinsicsCalibration.Status.invalid and not YAW_LIMITS[0] < self.raw_yaw < YAW_LIMITS[1]:
+      return False  # already known to be out of range, stay invalid until it is straightened
+    return self.valid_blocks >= INPUTS_NEEDED and abs(self.raw_yaw - self.rpy[2]) > MOUNT_MOVED_YAW
+
   def handle_v_ego(self, v_ego: float) -> None:
     self.v_ego = v_ego
 
@@ -205,7 +215,10 @@ class Calibrator:
                              -np.arctan2(trans[2], trans[0]),
                              np.arctan2(trans[1], trans[0])])
     new_rpy = euler_from_rot(rot_from_euler(self.get_smooth_rpy()).dot(rot_from_euler(observed_rpy)))
+    raw_yaw = new_rpy[2]
     new_rpy = sanity_clip(new_rpy)
+    if not np.isfinite(raw_yaw):
+      raw_yaw = new_rpy[2]
 
     if len(wide_from_device_euler) == 3:
       new_wide_from_device_euler = np.array(wide_from_device_euler)
@@ -218,6 +231,7 @@ class Calibrator:
       new_height = HEIGHT_INIT
 
     self.rpys[self.block_idx] = moving_avg_with_linear_decay(self.rpys[self.block_idx], new_rpy, self.idx, float(BLOCK_SIZE))
+    self.raw_yaw = moving_avg_with_linear_decay(self.raw_yaw, raw_yaw, self.idx, float(BLOCK_SIZE))
     self.wide_from_device_eulers[self.block_idx] = moving_avg_with_linear_decay(self.wide_from_device_eulers[self.block_idx],
                                                                                 new_wide_from_device_euler, self.idx, float(BLOCK_SIZE))
     self.heights[self.block_idx] = moving_avg_with_linear_decay(self.heights[self.block_idx], new_height, self.idx, float(BLOCK_SIZE))
@@ -228,6 +242,10 @@ class Calibrator:
       # without saving it which could trigger recalibration on completion
       self.seeded = True
       self.rpy = self.rpys[0].copy()
+    elif self.idx == 0 and self.mount_moved():
+      cloudlog.event("calibration: mount moved", saved_yaw=float(self.rpy[2]), new_yaw=float(self.raw_yaw))
+      self.reset(self.rpys[self.block_idx], smooth_from=self.rpy)
+      self.cal_status = log.ExtrinsicsCalibration.Status.recalibrating
     elif self.idx == 0:
       self.block_idx += 1
       self.valid_blocks = max(self.block_idx, self.valid_blocks)
