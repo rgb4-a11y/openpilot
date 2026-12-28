@@ -7,7 +7,8 @@ import openpilot.cereal.messaging as messaging
 from openpilot.cereal import log
 from openpilot.common.params import Params
 from openpilot.selfdrive.locationd.calibrationd import Calibrator, INPUTS_NEEDED, INPUTS_WANTED, BLOCK_SIZE, MIN_SPEED_FILTER, \
-                                                         MAX_YAW_RATE_FILTER, SMOOTH_CYCLES, HEIGHT_INIT, MAX_ALLOWED_PITCH_SPREAD, MAX_ALLOWED_YAW_SPREAD
+                                                         MAX_YAW_RATE_FILTER, SMOOTH_CYCLES, HEIGHT_INIT, MAX_ALLOWED_PITCH_SPREAD, MAX_ALLOWED_YAW_SPREAD, \
+                                                         MOUNT_MOVED_YAW
 
 
 def process_messages(c, cam_odo_calib, cycles,
@@ -90,7 +91,7 @@ class TestCalibrationd(OpenpilotTestCase):
     process_messages(c, [0.0, 0.0, 0.0], BLOCK_SIZE * (INPUTS_NEEDED + 1))
     assert c.valid_blocks == INPUTS_NEEDED
     np.testing.assert_allclose(c.rpy, [0.0, 0.0, 0.0], atol=1e-3)
-    process_messages(c, [0.0, MAX_ALLOWED_PITCH_SPREAD*0.9, MAX_ALLOWED_YAW_SPREAD*0.9], BLOCK_SIZE + 10)
+    process_messages(c, [0.0, MAX_ALLOWED_PITCH_SPREAD*0.9, MOUNT_MOVED_YAW*0.9], BLOCK_SIZE + 10)
     assert c.valid_blocks == INPUTS_NEEDED + 1
     assert c.cal_status == log.ExtrinsicsCalibration.Status.calibrated
 
@@ -111,3 +112,63 @@ class TestCalibrationd(OpenpilotTestCase):
     assert c.valid_blocks == 0
     assert c.cal_status == log.ExtrinsicsCalibration.Status.recalibrating
     np.testing.assert_allclose(c.rpy, [0.0, 0.0, MAX_ALLOWED_YAW_SPREAD*1.1], atol=1e-2)
+
+  def _saved(self, yaw_deg):
+    msg = messaging.new_message('extrinsicsCalibration')
+    msg.extrinsicsCalibration.validBlocks = INPUTS_WANTED
+    msg.extrinsicsCalibration.rpyCalib = [0.0, 0.0, float(np.radians(yaw_deg))]
+    msg.extrinsicsCalibration.height = HEIGHT_INIT.tolist()
+    Params().put("CalibrationParams", msg.to_bytes(), block=True)
+    c = Calibrator(param_put=True)
+    c.param_put = False
+    assert c.cal_status == log.ExtrinsicsCalibration.Status.calibrated
+    return c
+
+  def _drive_at(self, c, yaw_deg, cycles):
+    # the camera sees its real yaw relative to the calibration in use
+    for _ in range(cycles):
+      process_messages(c, [0.0, 0.0, np.radians(yaw_deg) - c.get_smooth_rpy()[2]], 1)
+
+  def test_mount_moved_past_yaw_limit(self):
+    # 2026-12-28 drive 42: saved -2.87 deg, device reseated at about -4.9
+    c = self._saved(-2.87)
+    self._drive_at(c, -4.9, BLOCK_SIZE)
+    assert c.cal_status == log.ExtrinsicsCalibration.Status.recalibrating
+    assert c.valid_blocks == 0
+    # out of range for good: ends as invalid, never as calibrated
+    self._drive_at(c, -4.9, BLOCK_SIZE * INPUTS_NEEDED)
+    assert c.cal_status == log.ExtrinsicsCalibration.Status.invalid
+    # and stays invalid, however far past the limit it is
+    for yaw in (-4.9, -5.6, -4.6, -6.5):
+      for _ in range(4):
+        self._drive_at(c, yaw, BLOCK_SIZE // 2)
+        assert c.cal_status == log.ExtrinsicsCalibration.Status.invalid
+
+  def test_mount_moved_within_limits_recalibrates(self):
+    for start, new in ((-2.87, -1.5), (0.0, 1.5), (2.0, 0.0)):
+      c = self._saved(start)
+      self._drive_at(c, new, BLOCK_SIZE)
+      assert c.cal_status == log.ExtrinsicsCalibration.Status.recalibrating
+      self._drive_at(c, new, BLOCK_SIZE * INPUTS_NEEDED + 1)
+      assert c.cal_status == log.ExtrinsicsCalibration.Status.calibrated
+      np.testing.assert_allclose(c.rpy[2], np.radians(new), atol=np.radians(0.05))
+
+  def test_normal_yaw_noise_keeps_calibration(self):
+    c = self._saved(-2.87)
+    for i in range(20):
+      self._drive_at(c, -2.87 + (0.5 if i % 2 else -0.5), BLOCK_SIZE)
+      assert c.cal_status == log.ExtrinsicsCalibration.Status.calibrated
+
+  def test_mount_straightened_after_invalid(self):
+    c = self._saved(-2.87)
+    self._drive_at(c, -4.9, BLOCK_SIZE * (INPUTS_NEEDED + 1))
+    assert c.cal_status == log.ExtrinsicsCalibration.Status.invalid
+    self._drive_at(c, -1.0, BLOCK_SIZE)
+    assert c.cal_status == log.ExtrinsicsCalibration.Status.recalibrating
+    self._drive_at(c, -1.0, BLOCK_SIZE * INPUTS_NEEDED + 1)
+    assert c.cal_status == log.ExtrinsicsCalibration.Status.calibrated
+
+  def test_nan_odometry_is_not_a_move(self):
+    c = self._saved(-0.5)
+    process_messages(c, [0.0, 0.0, float("nan")], BLOCK_SIZE)
+    assert c.cal_status == log.ExtrinsicsCalibration.Status.calibrated
