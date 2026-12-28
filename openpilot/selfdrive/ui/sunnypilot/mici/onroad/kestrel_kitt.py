@@ -4,7 +4,7 @@ Only drawing and math here: the boot spinner uses this before params are built. 
 overlay live in kestrel_orb.py. Everything is plain rectangles, because the device UI renders on the CPU.
 
 Red is also the critical alert color, so onroad this only shows while she is active and any alert hides it. The
-engaged lane lines and wheel stay her rose.
+engaged lane lines and wheel are the same red (Rich, 2026-12-27; they were her rose).
 """
 import math
 

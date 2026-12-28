@@ -138,7 +138,7 @@ def test_turn_trip():
   assert k.said == ["We've barely moved yet."] and k.ha.conversed == []
   k, _ = make_kestrel(["how's the drive going"], onroad=False)
   k.turn()
-  assert k.ha.conversed == ["how's the drive going"]
+  assert k.ha.conversed == ["[from the car] how's the drive going"]
 
 
 # --- soundd: when she is turned down ------------------------------------------------------------
