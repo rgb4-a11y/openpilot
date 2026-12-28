@@ -15,7 +15,7 @@
 
 On her own she only speaks up through Callouts (callouts.py): never over an alarm, and only while idle.
 
-Under a mile from home she tells the house "almost home", and at Park she hands it the trip (homecoming.py).
+At Park, and on reaching home, she hands the house the trip (homecoming.py).
 The car's position never leaves the comma.
 
 kestreld never touches the car. The only paths to the car are a set-speed request that card's
@@ -174,7 +174,7 @@ class Kestrel:
     self.approach = homecoming.Approach(homecoming.load_home())
     self.gear: str | None = None
     self.stopped = threading.Event()      # set when run() ends, so a restart leaves no old threads behind
-    self.house_q: queue.Queue[str] = queue.Queue()   # "near" / "report", worked off by house_loop
+    self.house_q: queue.Queue[str] = queue.Queue()   # "report", worked off by house_loop
     self.wake_mono = 0.0
     self.wake_wall = 0.0
     self.is_metric = self.params.get_bool("IsMetric")
@@ -412,21 +412,9 @@ class Kestrel:
         wait = 30.0
         continue
       try:
-        self.almost_home() if what == "near" else self.report_drive()
+        self.report_drive()
       except Exception as e:
         cloudlog.warning(f"kestrel {what} failed: {type(e).__name__}")
-
-  def almost_home(self) -> None:
-    """Tell the house, for its lights. She only speaks if it has news: he knows he is almost home."""
-    text = None
-    try:
-      text = homecoming.spoken(self.ha.run_script("kestrel_almost_home"))
-      cloudlog.info("kestrel told the house: almost home")
-    except Exception as e:
-      cloudlog.warning(f"kestrel couldn't tell the house: {type(e).__name__}")
-    if text:
-      with self.lock:
-        self.callouts.news(time.monotonic(), callouts.Callout(text))
 
   def report_drive(self) -> None:
     with self.lock:
@@ -763,9 +751,8 @@ class Kestrel:
         for name in ("gpsLocationExternal", "gpsLocation"):
           if sm.updated[name] and sm[name].hasFix:
             gps = sm[name]
-            what = self.approach.update(now, (gps.latitude, gps.longitude), gps.horizontalAccuracy)
-            if what is not None:
-              self.tell_house("near" if what == "near" else "report")   # again at Park, if the power lasts
+            if self.approach.update(now, (gps.latitude, gps.longitude), gps.horizontalAccuracy) is not None:
+              self.tell_house("report")   # again at Park, if the power lasts
         for sock in event_socks:
           for m in messaging.drain_sock(sock):
             if m.which() == "longitudinalPlanSP":

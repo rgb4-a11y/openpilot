@@ -1,4 +1,4 @@
-"""Coming home: when the house is told, what it is told, and that nothing else leaves the comma."""
+"""Coming home: the drive report, and that nothing else leaves the comma."""
 import json
 import math
 import queue
@@ -55,11 +55,11 @@ def test_distance():
   assert homecoming.distance_m(HOME, at(1609)) == pytest.approx(1609, abs=2)
 
 
-def test_tells_the_house_once_a_mile_out_then_on_arrival():
+def test_arrival_is_once_at_the_house():
   a = Approach(HOME)
   said = drive(a, range(6000, 0, -20))
-  assert [r for _, r in said] == ["near", "arrived"]
-  assert 6000 - 20 * said[0][0] == pytest.approx(1130, abs=40)
+  assert [r for _, r in said] == ["arrived"]
+  assert 6000 - 20 * said[0][0] == pytest.approx(140, abs=20)
 
 
 def test_leaving_home_or_moving_the_car_says_nothing():
@@ -74,12 +74,8 @@ def test_driving_away_from_inside_the_mile_never_counts():
   assert drive(a, range(800, 2300, 20)) == []   # GPS only came back when already leaving
 
 
-def test_past_home_and_back_waits():
-  a = Approach(HOME)
-  legs = [*range(3000, 900, -20), *range(900, 3000, 20)]
-  assert [r for _, r in drive(a, legs)] == ["near"]
-  assert [r for _, r in drive(a, range(3000, 100, -20), t0=200)] == ["arrived"]   # too soon to say it again
-  assert [r for _, r in drive(a, range(3000, 100, -20), t0=5000)] == ["near", "arrived"]
+def test_driving_past_home_is_not_an_arrival():
+  assert drive(Approach(HOME), [*range(3000, 900, -20), *range(900, 3000, 20)]) == []
 
 
 def test_bad_fixes_and_no_home():
@@ -87,30 +83,6 @@ def test_bad_fixes_and_no_home():
   assert drive(Approach(HOME), range(6000, 0, -20), acc=200.0) == []
   assert drive(Approach(HOME), range(6000, 0, -20), acc=0.0) == []
   assert Approach(HOME).update(0.0, (math.nan, 1.0), 1.0) is None
-
-
-@pytest.mark.parametrize("answer,text", [
-  ({"say": "Almost home. The robot is stuck."}, "The robot is stuck."), ({"say": "Almost home."}, None),
-  ({"say": "  "}, None), ({"say": 5}, None), ({}, None), (None, None), ({"say": "a\nb"}, "a b"),
-])
-def test_spoken(answer, text):
-  assert homecoming.spoken(answer) == text
-
-
-def test_news_waits_for_quiet_then_goes_stale():
-  c = callouts.Callout("The robot vacuum is stuck.")
-  n = callouts.Callouts()
-  n.news(0.0, c)
-  n.alert(0.0, "steerSaturated", True)
-  assert n.next(1.0, True) is None          # an alarm is sounding
-  n.alert(2.0, "", False)
-  assert n.next(2.5, True) is None
-  assert n.next(4.0, True) is not c         # first why
-  assert n.next(5.0, False) is None         # he's talking to her
-  assert n.next(6.0, True) is c
-  assert n.next(7.0, True) is None
-  n.news(10.0, c)
-  assert n.next(10.0 + callouts.NEWS_FRESH_S + 1, True) is None and n.next(42.0, True) is None
 
 
 class House:
@@ -143,18 +115,6 @@ def k(monkeypatch, tmp_path):
 def go(k, miles=10.0):
   for i in range(int(miles * 1609.344 / 25) + 1):
     k.trip.update(float(i), 25.0, True)
-
-
-def test_almost_home_tells_the_house_and_only_speaks_news(k):
-  k.ha = House({"say": "Almost home. Someone's in the carport."})
-  k.almost_home()
-  assert k.ha.calls == [("kestrel_almost_home", None)]   # no data at all, so no position
-  assert k.callouts._news[0] == callouts.Callout("Someone's in the carport.")
-  k.callouts = callouts.Callouts()
-  for house in (House({"say": "Almost home."}), House(fail=1)):
-    k.ha = house
-    k.almost_home()
-    assert len(house.calls) == 1 and k.callouts._news is None
 
 
 def test_report_carries_numbers_only(k):
@@ -231,7 +191,7 @@ def test_feed_park_and_approach(k):
   assert asked(k) == ["report", "report"]
   for i, m in enumerate(range(3000, 100, -20)):
     k.feed(SM(gpsLocationExternal=gps(m)), [], 10.0 + i)
-  assert asked(k) == ["near", "report"]
+  assert asked(k) == ["report"]   # and nothing on the way in: Home Assistant has its own home zone
 
 
 def test_feed_ignores_no_fix_and_off(k):
@@ -253,6 +213,6 @@ def test_ha_calls(monkeypatch):
   monkeypatch.setattr(ha_client.requests, "post", lambda url, **kw: seen.append((url, kw["json"])) or answer({"service_response": {"say": "hi"}}))
   monkeypatch.setattr(ha_client.requests, "get", lambda url, **kw: answer({"attributes": {"latitude": 1, "longitude": 2}}))
   ha = HAClient("https://h", "t")
-  assert ha.run_script("kestrel_almost_home") == {"say": "hi"}
-  assert seen == [("https://h/api/services/script/kestrel_almost_home?return_response", {})]
+  assert ha.run_script("kestrel_drive_report") == {"say": "hi"}
+  assert seen == [("https://h/api/services/script/kestrel_drive_report?return_response", {})]
   assert ha.home_position() == (1.0, 2.0)
