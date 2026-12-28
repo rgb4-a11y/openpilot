@@ -11,7 +11,6 @@ from dataclasses import dataclass, field
 from openpilot.sunnypilot.kestrel.explain import PLAIN
 
 LINES = {
-  "almost_home": "Almost home.",
   "green_light": "Light's green.",
   "lead_moving": "The car ahead is moving.",
   "blind_spot": "Car in your blind spot.",

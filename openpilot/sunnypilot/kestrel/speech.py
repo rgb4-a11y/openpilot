@@ -135,8 +135,8 @@ _P_ABSOLUTE = [
 _P_RELATIVE = [
   (rf"\b(?:more|increase|lengthen|widen)\s+(?:the\s+)?{_ROOM}\b", +1),
   (r"\b(?:longer|bigger|larger|wider)\s+(?:following\s+distance|follow\s+distance|gap)\b", +1),
-  (r"\bgive\s+(?:me|us)\s+(?:a\s+(?:bit|little)\s+)?(?:more|a\s+bigger|a\s+longer)\s+(?:room|space|gap|distance)\b", +1),
-  (r"^(?:back\s+off|drop\s+back|fall\s+back|hang\s+back)(?:\s+(?:a\s+(?:bit|little)|some))?\s*$", +1),
+  (r"\bgive\s+(?:me|us)\s+(?:a\s+(?:little\s+)?(?:bit|little)\s+)?(?:more|a\s+bigger|a\s+longer)\s+(?:room|space|gap|distance)\b", +1),
+  (r"^(?:back\s+off|drop\s+back|fall\s+back|hang\s+back)(?:\s+(?:a\s+(?:little\s+)?(?:bit|little)|some))?\s*$", +1),
   (r"\bfollow\s+(?:further|farther)(?:\s+back)?\b", +1),
   (rf"\b(?:less|decrease|reduce|shorten|shrink)\s+(?:the\s+)?{_ROOM}\b", -1),
   (r"\b(?:shorter|smaller|tighter)\s+(?:following\s+distance|follow\s+distance|gap)\b", -1),
@@ -163,7 +163,7 @@ _YES = (r"(?:yes|yeah|yep|yup|confirm(?:ed)?|correct|affirmative|sure|absolutely
         r"go ahead|go for it|thats right|thats correct|sounds good|ok|okay)")
 _YES_FILL = r"(?:please|thanks|thank you|kestrel|uh|um|set it|change it|make it)"
 _YES_ONLY = re.compile(rf"^(?:(?:uh|um)\s+)*{_YES}(?:\s+(?:{_YES}|{_YES_FILL}))*$")
-_YES_NUMBER = re.compile(rf"^(?P<yes>.+?)\s+(?:to\s+)?(?P<n>{_NUM}){_UNIT}$")
+_YES_NUMBER = re.compile(rf"^(?P<yes>.+?)\s+(?:(?:to|at)\s+)?(?P<n>{_NUM}){_UNIT}$")
 # Any of these anywhere means no. Unclear also means no, so this list errs wide.
 _NO = {"no", "nope", "not", "cancel", "never mind", "nevermind", "stop", "dont", "do not", "negative",
        "wait", "hold on", "nah"}
@@ -185,6 +185,64 @@ def parse_confirm(text: str, value: int | None = None) -> bool | None:
       return None
     t = m.group("yes")
   return True if _YES_ONLY.match(t) else None
+
+
+# She says what she is doing and does it; then he can take it back or correct it (Rich, 2026-12-27).
+# FINE: nothing against it. NO: he took it back. UNCLEAR: he said something that is neither.
+FINE, NO, UNCLEAR = "fine", "no", "unclear"
+
+_FINE_ONLY = re.compile(rf"^(?:(?:{_YES}|please|thanks|thank you|kestrel|uh|um|cool|great|perfect|good|nice|alright|all right)(?:\s+|$))+$")
+_OBJECT = _NO | {"wrong", "undo", "never", "put it back", "go back"}
+_CORRECTS = {"i said", "i meant", "i want", "i wanted", "make it", "make that", "actually", "instead", "set it to", "change it to"}
+_LEAD_NO = re.compile(r"^(?:(?:no|nope|nah|wait|hold on|stop|sorry|not that|wrong|actually|i said|i meant|kestrel)\s+)+")
+_REJECTS = r"(?:not|didnt\s+say|did\s+not\s+say|dont\s+(?:want|go|do|set\s+it\s+to)|never\s+said|didnt\s+mean)\s+"
+
+
+def _has(t: str, phrases: set[str]) -> bool:
+  return any(f" {p} " in f" {t} " for p in phrases)
+
+
+def parse_speed_objection(text: str, offered: int, cmd: SpeedCommand) -> "str | SpeedCommand":
+  """What he said after "Okay, setting the speed to <offered>": FINE, NO, UNCLEAR, or the speed he wants instead."""
+  t = _strip_address(normalize(text))
+  if not t or _FINE_ONLY.match(t) or parse_confirm(t, offered) is True:
+    return FINE
+  objects = _has(t, _OBJECT)
+  rest = _LEAD_NO.sub("", t)
+  again = parse_speed(rest)
+  if again is not None and again.relative and not _has(rest, _NO):
+    return again
+  kept = re.sub(rf"\b{_REJECTS}{_NUM}", " ", t)          # "I didn't say 50, I said 55"
+  numbers = {words_to_int(m) for m in re.findall(rf"\b{_NUM}\b", kept)} - {None}
+  floor = 1 if cmd.relative else 10                       # "that one" is not a speed
+  others = [n for n in numbers if n != offered and n >= floor and not (cmd.relative and n == abs(cmd.value))]
+  asks = objects or again is not None or _has(t, _CORRECTS) or re.fullmatch(rf"{_NUM}{_UNIT}", t) is not None
+  if len(others) == 1 and asks:
+    n = others[0]
+    if cmd.relative and n <= 20:                          # "up 5" ... "no, I said 10"
+      return SpeedCommand(n if cmd.value > 0 else -n, relative=True)
+    return SpeedCommand(n, relative=False)
+  if objects:
+    return NO
+  return FINE if asks and not others and offered in numbers else UNCLEAR
+
+
+def parse_personality_objection(text: str, offered: int) -> "str | PersonalityCommand":
+  """The same after "Okay, following distance <offered>"."""
+  t = _strip_address(normalize(text))
+  if not t or _FINE_ONLY.match(t) or parse_confirm(t) is True:
+    return FINE
+  objects = _has(t, _OBJECT)
+  rest = _LEAD_NO.sub("", t)
+  again = parse_personality(rest)
+  if again is not None and again.target != offered and not _has(rest, _NO):
+    return again
+  levels = {_LEVELS[m] for m in re.findall(rf"\b({_LEVEL})\b", re.sub(rf"\b{_REJECTS}(?:{_LEVEL})\b", " ", t))} - {offered}
+  if len(levels) == 1 and (objects or _has(t, _CORRECTS) or t in _LEVELS):
+    return PersonalityCommand(target=levels.pop())
+  if objects:
+    return NO
+  return FINE if again is not None else UNCLEAR
 
 
 def speakable_speed(value: int, metric: bool) -> str:

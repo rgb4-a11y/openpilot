@@ -39,6 +39,7 @@ class HAClient:
     self.pipeline_id = pipeline_id or None
     self.timeout = timeout
     self._pipeline: dict | None = None
+    self.sent_bytes = 0   # mic audio the last run was given
     self.last_stt_engine: str | None = None   # what the last run's stt-start named (bench check reads it)
 
   # --- websocket plumbing ---------------------------------------------------
@@ -102,14 +103,18 @@ class HAClient:
 
   # --- the two halves of a turn ---------------------------------------------
   def transcribe(self, audio: "queue.Queue[bytes | None]", max_seconds: float = 12.0,
-                 require_stt: str | None = None) -> str:
+                 require_stt: str | None = None, quiet_s: float | None = None) -> str:
     """Stream PCM chunks from `audio` (None ends it) into the pipeline's STT. Returns the raw transcript,
     still carrying any Speaker Gate tag.
 
     require_stt: the STT engine HA must report in this run's stt-start event (e.g. "stt.speaker_gate").
     The car trusts untagged text as Rich only because Speaker Gate withholds everyone else; if the
     pipeline's STT were ever changed to a plain engine, untagged text would no longer mean Rich. So a
-    run whose stt-start names any other engine, or that never says, raises instead of returning text."""
+    run whose stt-start names any other engine, or that never says, raises instead of returning text.
+
+    quiet_s: listening for an objection. The mic closes after this long unless he has started talking
+    (max_seconds is then the limit). A run that ends without a transcript raises instead of returning "",
+    which has to mean that he said nothing."""
     pid = self.pipeline()["id"]
     ws = self._connect()
     try:
@@ -120,7 +125,9 @@ class HAClient:
       engine = None
       self.last_stt_engine = None
       sending = True
-      audio_deadline = time.monotonic() + max_seconds
+      opened = time.monotonic()
+      audio_deadline = opened + (max_seconds if quiet_s is None else min(quiet_s, max_seconds))
+      self.sent_bytes = 0
       events = self._events(ws, 1, deadline)
       for ev in events:
         if ev is not None:
@@ -130,6 +137,8 @@ class HAClient:
           elif t == "stt-start":
             engine = (ev.get("data") or {}).get("engine")
             self.last_stt_engine = engine
+          elif t == "stt-vad-start":
+            audio_deadline = opened + max_seconds
           elif t == "stt-vad-end":
             sending = False
           elif t == "stt-end":
@@ -137,6 +146,8 @@ class HAClient:
               raise HAError(f"stt engine {engine!r} is not {require_stt!r}; refusing the transcript")
             return (ev["data"].get("stt_output") or {}).get("text", "")
           elif t == "run-end":
+            if quiet_s is not None:
+              raise HAError("the run ended without a transcript")
             return ""
         if handler is not None and sending:
           ws.settimeout(self.timeout)   # a weak signal may take longer than the 50 ms used for listening
@@ -150,6 +161,7 @@ class HAClient:
               sending = False
               break
             ws.send_binary(bytes([handler]) + chunk)
+            self.sent_bytes += len(chunk)
           if not sending:
             ws.send_binary(bytes([handler]))  # end of audio
       return ""

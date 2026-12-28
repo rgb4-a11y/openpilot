@@ -103,13 +103,6 @@ def test_fetched_callout_is_dropped_when_late_or_an_alarm_started(monkeypatch, t
   assert len(k.played) == said and k.need_wake_reset
 
 
-def test_almost_home_alone_uses_the_kept_line():
-  k, _ = make_kestrel([])
-  k.ha.run_script = lambda name, data=None: {"say": "Almost home."}
-  k.almost_home()
-  assert k.callouts._news[0].line == "almost_home"
-
-
 def test_dropped_connection_is_offline():
   import websocket
   for e in (websocket.WebSocketTimeoutException("x"), websocket.WebSocketConnectionClosedException("x")):

@@ -58,9 +58,11 @@ class Approach:
 
 
 def spoken(answer: dict | None) -> str | None:
-  """What the house wants said, or None to use the kept line."""
+  """News from the house (someone in the carport, a stuck vacuum), or None. The script opens with "Almost home.",
+  which he knows and doesn't want to hear (2026-12-27)."""
   text = (answer or {}).get("say")
-  return " ".join(text.split())[:300] if isinstance(text, str) and text.strip() else None
+  text = " ".join(text.split()) if isinstance(text, str) else ""
+  return text.removeprefix("Almost home.").strip()[:300] or None
 
 
 def _write(path: str, data: dict) -> None:

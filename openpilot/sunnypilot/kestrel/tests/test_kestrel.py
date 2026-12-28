@@ -92,7 +92,7 @@ class TestGate:
 
 
 MPH = CV.MPH_TO_KPH
-BASE = dict(enabled=True, own_set_speed=True, v_cruise_kph=55 * MPH, v_cruise_min=20 * MPH, buttons_active=False)
+BASE = dict(enabled=True, own_set_speed=True, v_cruise_min=20 * MPH, buttons_active=False)
 
 
 def req(kph, t=100.0):
@@ -116,12 +116,8 @@ class TestFence:
   def test_buttons_win(self):
     assert evaluate(req(60 * MPH), 100.1, **{**BASE, "buttons_active": True})[1] == "driver_buttons"
 
-  def test_step_limit(self):
-    assert evaluate(req(75 * MPH), 100.1, **BASE)[0] is not None          # exactly +20 allowed
-    assert evaluate(req(76 * MPH), 100.1, **BASE)[1] == "step_too_big"
-
   def test_abs_max(self):
-    assert evaluate(req(ABS_MAX_KPH + 1), 100.1, **{**BASE, "v_cruise_kph": ABS_MAX_KPH})[1] == "out_of_range"
+    assert evaluate(req(ABS_MAX_KPH + 1), 100.1, **BASE)[1] == "out_of_range"
 
   def test_below_min(self):
     assert evaluate(req(5), 100.1, **BASE)[1] == "out_of_range"
@@ -220,7 +216,7 @@ class TestVoiceSpeedUpdate:
   def _vs(self, val):
     from openpilot.sunnypilot.kestrel.voice_speed import VoiceSpeed, POLL_EVERY
     vs = VoiceSpeed.__new__(VoiceSpeed)
-    vs.mem, vs.frame, vs.last_id = self.Mem(val), POLL_EVERY - 1, None
+    vs.mem, vs.frame, vs.last_id, vs.target, vs.left_at = self.Mem(val), POLL_EVERY - 1, None, None, None
     return vs
 
   @pytest.mark.parametrize("val", ["{not json", ["a"], 5, RuntimeError("io"), {"id": "x", "kph": "fast", "t": 0}])
