@@ -1,6 +1,9 @@
-"""Coming home: tell the house when he is under a mile out, and hand over the drive when he parks. Decisions are pure, so tested offline.
+"""Coming home: hand the drive over to the house when he gets there or parks. Decisions are pure, so tested offline.
 
-Privacy: where the car is never leaves the comma. The house hears "almost home", and the trip in numbers and words.
+It does nothing about his arrival itself: Home Assistant already reacts to its home zone, and Rich doesn't want it twice
+(2026-12-27; until then the comma told the house "almost home" 0.7 miles out, for the lights).
+
+Privacy: where the car is never leaves the comma. The house gets the trip in numbers and words.
 Home's coordinates are read from Home Assistant's own home zone and kept on the comma, never in the code or the logs.
 """
 import json
@@ -11,12 +14,9 @@ from dataclasses import dataclass
 HOME_FILE = "/data/media/0/kestrel/home.json"
 REPORT_FILE = "/data/media/0/kestrel/drive_report.json"
 
-NEAR_M = 1200.0         # straight line, a minute or so out; not more, one real drive passes 0.79 miles from home and goes on
 AWAY_M = 2400.0         # he has to have been this far out first, so moving the car around never counts
 ARRIVED_M = 150.0
 MAX_ACCURACY_M = 50.0
-CLOSING_M = 60.0        # this much nearer than the farthest point of the last stretch: heading in, not a stray fix
-AGAIN_S = 600.0         # drove past home and came back: at most every ten minutes
 REPORT_MIN_M = 800.0    # shorter than this is parking, not a drive
 
 
@@ -30,39 +30,18 @@ def distance_m(a: tuple[float, float], b: tuple[float, float]) -> float:
 class Approach:
   home: tuple[float, float] | None = None
   _been_away: bool = False
-  _edge: float | None = None       # farthest since coming inside the circle
-  _told_at: float = -1e9
-  _inbound: bool = False           # told the house, not there yet
 
   def update(self, now: float, pos: tuple[float, float], accuracy: float) -> str | None:
-    """One GPS fix. "near" once on the way in, "arrived" once at the house, else None."""
+    """One GPS fix. "arrived" once at the house after having been away, else None."""
     if self.home is None or not all(map(math.isfinite, (*pos, accuracy))) or not 0 < accuracy <= MAX_ACCURACY_M:
       return None
     d = distance_m(pos, self.home)
     if d >= AWAY_M:
-      self._been_away, self._edge, self._inbound = True, None, False
-      return None
-    if self._inbound and d <= ARRIVED_M:
-      self._inbound = False
+      self._been_away = True
+    elif self._been_away and d <= ARRIVED_M:
+      self._been_away = False
       return "arrived"
-    if not self._been_away or d > NEAR_M:
-      return None
-    self._edge = d if self._edge is None else max(self._edge, d)
-    if self._edge - d < CLOSING_M:
-      return None
-    self._been_away, self._edge, self._inbound = False, None, True
-    if now - self._told_at < AGAIN_S:
-      return None
-    self._told_at = now
-    return "near"
-
-
-def spoken(answer: dict | None) -> str | None:
-  """News from the house (someone in the carport, a stuck vacuum), or None. The script opens with "Almost home.",
-  which he knows and doesn't want to hear (2026-12-27)."""
-  text = (answer or {}).get("say")
-  text = " ".join(text.split()) if isinstance(text, str) else ""
-  return text.removeprefix("Almost home.").strip()[:300] or None
+    return None
 
 
 def _write(path: str, data: dict) -> None:
