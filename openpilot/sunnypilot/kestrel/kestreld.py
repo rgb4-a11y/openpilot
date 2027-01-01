@@ -6,6 +6,7 @@
     -> gate check here (fails closed: not Rich = silence)
     -> speed command?  yes: say it, ASK card via KestrelSpeedRequest, then listen for a no or a correction
     -> following distance?  yes: the same, ASKing selfdrived via KestrelPersonalityRequest
+    -> "you drive"?  she sets the speed from the signs the car reads, each one said first and ASKed the same way (you_drive.py)
     -> "how fast am I going"?  answer from the car (read-only)
     -> "mark that"?  ASK the UI to press the bookmark (KestrelBookmarkRequest), note it in marks.jsonl
     -> "why did it let go" / "what was that"?  answer from her DriveLog of drops and alerts (read-only)
@@ -44,7 +45,7 @@ from openpilot.cereal import messaging
 from openpilot.common.constants import CV
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
-from openpilot.sunnypilot.kestrel import bookmark, callouts, explain, homecoming, phrases, speech
+from openpilot.sunnypilot.kestrel import bookmark, callouts, explain, homecoming, phrases, speech, you_drive
 from openpilot.sunnypilot.kestrel.gate import SpeakerGate
 from openpilot.sunnypilot.kestrel.ha_client import HAClient, HAError
 from openpilot.sunnypilot.kestrel import voice_personality as vp
@@ -171,6 +172,9 @@ class Kestrel:
     self.drive = explain.DriveLog()       # fed by the main loop, read by the turn thread under self.lock
     self.callouts = callouts.Callouts()   # both fed and read by the main loop, trip also by the turn thread
     self.trip = callouts.Trip()
+    self.you_drive = you_drive.YouDrive()   # under self.lock
+    self.sign_limit = 0.0                 # m/s, 0 unless read from a sign
+    self.limit_source = "unknown"
     self.approach = homecoming.Approach(homecoming.load_home())
     self.gear: str | None = None
     self.stopped = threading.Event()      # set when run() ends, so a restart leaves no old threads behind
@@ -341,6 +345,10 @@ class Kestrel:
           return
 
         car_ok = self.gate.enabled   # never with Speaker Gate off
+        drive = speech.parse_drive(g.text) if car_ok and self.speed_enabled else None
+        if drive is not None and (drive != speech.DRIVE_OFF or self.you_drive.on):   # "I've got it" means nothing when she hasn't
+          self.drive_turn(drive)
+          return
         cmd = speech.parse_speed(g.text) if car_ok and self.speed_enabled else None
         pcmd = speech.parse_personality(g.text) if car_ok and self.personality_enabled and cmd is None else None
         if (cmd is not None or pcmd is not None) and not self.onroad:
@@ -533,6 +541,136 @@ class Kestrel:
     self.hold_speed(before)
     self.say("I keep getting that wrong, so I stopped.")
 
+  # --- "you drive" ------------------------------------------------------------------
+  def signed_limit(self) -> int:
+    """The limit read from a sign, in the car's display unit, 0 for none."""
+    return round(self.sign_limit * (CV.MS_TO_KPH if self.is_metric else CV.MS_TO_MPH))
+
+  def drive_turn(self, what: str) -> None:
+    self.is_metric = self.params.get_bool("IsMetric")
+    if what == speech.DRIVE_ASK:
+      self.say("Yes, I'm setting the speed from the signs." if self.you_drive.on else "No, the speed is yours.")
+      return
+    if what == speech.DRIVE_OFF:
+      self.drive_off()
+      self.say(f"Okay, it's yours. The speed stays at {self.set_mph(self.v_cruise_kph)}." if self.engaged else "Okay, it's yours.")
+      return
+    if not self.onroad:
+      self.say("The car's off, so I won't touch it. That would have worked on the road.")
+      return
+    if self.you_drive.on:
+      self.say("I already have the speed.")
+      return
+    if not self.engaged or self.v_cruise_kph >= 250:
+      self.say("Cruise isn't engaged, so I can't take the speed.")
+      return
+    if not self.op_long():
+      self.say("I can only do that when openpilot is driving the speed.")
+      return
+    if self.limit_source == "unknown":
+      self.say("I can't see the speed limit signs right now.")
+      return
+
+    limit, before = self.signed_limit(), self.v_cruise_kph
+    now = you_drive.YouDrive.usable(limit)
+    if not self.say(f"Okay, I've got the speed. The sign says {limit}." if now else "Okay, I've got the speed. I'll change it at the next sign."):
+      return
+    if not self.engaged or abs(self.v_cruise_kph - before) > 0.05:
+      self.speed_refused({"reason": "driver_changed" if self.engaged else "not_engaged"})
+      return
+    changed = False
+    if now and limit != self.set_mph(before):
+      ack = self.ask_car(REQ_KEY, ACK_KEY, {"kph": limit * self.to_kph()})
+      if not (ack and ack.get("ok")):
+        self.speed_refused(ack)
+        return
+      changed = True
+    with self.lock:
+      self.you_drive.start(limit if now else 0)
+    cloudlog.info(f"kestrel you drive: on, sign {limit}")
+    try:
+      said = self.objection(speech.parse_drive_objection)
+    except Exception:
+      self.drive_off()   # she can't hear a no, so she doesn't go on
+      raise
+    if said == speech.FINE:
+      return
+    undone = False
+    if changed:
+      ack = self.ask_car(REQ_KEY, ACK_KEY, {"kph": before, "undo": True})
+      undone = bool(ack and ack.get("ok"))
+    self.drive_off()
+    back = f" Back to {self.set_mph(before)}." if undone else ""
+    self.say(("Okay, it's yours." if said == speech.NO else "I heard something, so it's yours.") + back)
+
+  def drive_off(self) -> None:
+    """She stops setting the speed, and a climb she is in the middle of stops where it is."""
+    with self.lock:
+      was = self.you_drive.on
+      self.you_drive.stop()
+    if was:
+      cloudlog.info("kestrel you drive: off")
+      self.ask_car(REQ_KEY, ACK_KEY, {"hold": True})
+
+  def to_kph(self) -> float:
+    return 1.0 if self.is_metric else CV.MPH_TO_KPH
+
+  def drive_move(self, m: you_drive.Move) -> None:
+    """One line of "you drive", and the speed that goes with it. Nothing is set that she couldn't say."""
+    try:
+      before = None
+      if m.line != you_drive.YOURS:   # still climbing to the sign before? Not past this one
+        ack = self.ask_car(REQ_KEY, ACK_KEY, {"hold": True})
+        before = ack.get("kph") if ack and ack.get("ok") else None
+        if before is None and m.limit is not None:
+          self.speed_refused(ack)
+          return
+      asked = time.monotonic()
+      wav = phrases.load(m.line) or self.ha.speak_wav(m.text)
+      if self.callouts.alarm_on:
+        cloudlog.info("kestrel you drive: an alarm started, so nothing said or set")
+        self.drive_again(m)
+        return
+      if time.monotonic() - asked > CALLOUT_FETCH_S or wav_seconds(wav) < 0.1:
+        raise ValueError("her voice didn't come in time")
+      self.set_state("speaking")
+      self.play(wav)
+      if m.limit is None:
+        return
+      with self.lock:
+        still = self.you_drive.on and self.engaged and self.signed_limit() == m.limit and not self.callouts.alarm_on
+      if not still or abs(self.v_cruise_kph - before) > 0.05:   # the sign ran out, he took over, or he set his own while she spoke
+        cloudlog.info(f"kestrel you drive: {m.limit} no longer wanted")
+        return
+      ack = self.ask_car(REQ_KEY, ACK_KEY, {"kph": m.limit * self.to_kph()})
+      cloudlog.info(f"kestrel you drive: sign {m.limit}, set speed was {self.set_mph(before)}, answer {ack}")
+      if not (ack and ack.get("ok")) and (ack or {}).get("reason") not in ("driver_buttons", "not_engaged"):
+        self.speed_refused(ack)
+    except Exception as e:
+      cloudlog.warning(f"kestrel you drive failed: {e}")
+      try:
+        self.play(EARCON_OFFLINE)
+      except Exception:
+        pass
+    finally:
+      self.set_state("idle")
+      self.need_wake_reset = True
+
+  def drive_again(self, m: you_drive.Move) -> None:
+    """An alarm came first: deal with this sign after it."""
+    with self.lock:
+      if m.limit is not None and self.you_drive.last == m.limit:
+        self.you_drive.last = None
+
+  def drive_step(self, now: float, free: bool) -> you_drive.Move | None:
+    """Main loop: anything for "you drive" to do now?"""
+    with self.lock:
+      if not self.onroad:
+        self.you_drive.stop()
+        return None
+      self.you_drive.update(now, self.engaged, self.limit_source)
+      return self.you_drive.next(now, free, self.callouts.alarm_on, self.signed_limit(), self.set_mph(self.v_cruise_kph))
+
   def hold_speed(self, before: float | None) -> float | None:
     """Stop stepping where it is. Returns the set speed it stopped at. Nothing to stop before her first request."""
     if before is None:
@@ -655,7 +793,7 @@ class Kestrel:
     wake = WakeWord()
     cloudlog.info(f"kestreld up, wake word '{wake.name}'")
     audio_sock = messaging.sub_sock("rawAudioData", conflate=False, timeout=MIC_WAIT_MS)
-    sm = messaging.SubMaster(["carState", "selfdriveState", "carControl", "gpsLocation", "gpsLocationExternal"])
+    sm = messaging.SubMaster(["carState", "selfdriveState", "carStateSP", "carControl", "gpsLocation", "gpsLocationExternal"])
     # every message, not just the latest: a disable reason or a green light can last a single frame
     event_socks = [messaging.sub_sock(s, conflate=False) for s in ("onroadEvents", "onroadEventsSP", "longitudinalPlanSP")]
     self.set_state("idle")
@@ -702,6 +840,13 @@ class Kestrel:
           worker = threading.Thread(target=self.call_out, args=(c,), daemon=True)
           worker.start()
 
+      move = self.drive_step(now, self.state == "idle" and (worker is None or not worker.is_alive()))
+      if move is not None:
+        cloudlog.info(f"kestrel you drive: {move.text}")
+        self.state = "thinking"
+        worker = threading.Thread(target=self.drive_move, args=(move,), daemon=True)
+        worker.start()
+
       for m in msgs:
         pcm = bytes(m.rawAudioData.data)
         clean = self.high_pass.apply(pcm)   # the wake word keeps the raw audio it was tuned on
@@ -738,6 +883,9 @@ class Kestrel:
           if gear == "park" and self.gear not in (None, "park"):
             self.tell_house("report")
           self.gear = gear
+        if sm.updated["carStateSP"]:
+          self.sign_limit = sm["carStateSP"].signLimit
+          self.limit_source = str(sm["carStateSP"].limitSource)
         if sm.updated["carControl"]:
           self.lat_active = sm["carControl"].latActive
           self.drive.car(now, lat_active=self.lat_active)

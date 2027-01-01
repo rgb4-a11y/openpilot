@@ -35,7 +35,7 @@ except Exception:
   pkg.messaging = sys.modules["openpilot.cereal.messaging"]
   sys.modules["openpilot.cereal"] = pkg
 
-from openpilot.sunnypilot.kestrel import bookmark, callouts, explain, homecoming
+from openpilot.sunnypilot.kestrel import bookmark, callouts, explain, homecoming, you_drive
 from openpilot.sunnypilot.kestrel.speech import (MarkCommand, parse_explain, parse_mark, parse_personality,
                                                  parse_speed)
 
@@ -387,6 +387,7 @@ def make_kestrel(heard, onroad=True):
   k.wake_mono, k.wake_wall = 50.0, 1765737000.0
   k.drive = explain.DriveLog()
   k.callouts, k.trip = callouts.Callouts(), callouts.Trip()
+  k.you_drive, k.sign_limit, k.limit_source = you_drive.YouDrive(), 0.0, "none"
   k.is_metric, k.params = False, types.SimpleNamespace(get_bool=lambda key: False)
   k.said, k.played, k.asked = [], [], []
   k.approach, k.gear, k.house_q, k.homecoming_enabled = homecoming.Approach(), None, queue.Queue(), True

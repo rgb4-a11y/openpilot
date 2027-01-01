@@ -103,6 +103,42 @@ def parse_speed_question(text: str) -> bool:
   return any(re.search(p, t) for p in _SPEED_ASK)
 
 
+# "You drive": she sets the speed from the speed limit signs until he takes it back (you_drive.py). Whole sentences
+# only, so "you drive me crazy" and "how do you drive" stay talk.
+DRIVE_ON, DRIVE_OFF, DRIVE_ASK = "on", "off", "ask"
+_DRIVE_LEAD = r"^(?:(?:ok|okay|alright|all\s+right|hey|so|now|kay|kestrel|go\s+ahead\s+and)\s+)*"
+_DRIVE_TAIL = r"(?:\s+(?:now|please|for\s+(?:me|us|now|a\s+(?:while|bit|minute))|a\s+while|the\s+car|kestrel|thanks))*$"
+_DRIVE = [
+  (r"(?:you\s+(?:can\s+|should\s+)?)?drive", DRIVE_ON),
+  (r"you\s+(?:take|set|handle|do|control|manage)\s+(?:over\s+)?the\s+speed", DRIVE_ON),
+  (r"follow\s+the\s+(?:speed\s+limits?(?:\s+signs?)?|signs)", DRIVE_ON),
+  (r"(?:ill|i\s+will|let\s+me|im\s+going\s+to|i\s+want\s+to)\s+drive", DRIVE_OFF),
+  (r"im\s+driving", DRIVE_OFF),
+  (r"(?:you\s+can\s+)?stop\s+(?:driving|setting\s+(?:the|my)\s+speed|following\s+the\s+(?:speed\s+limits?|signs))", DRIVE_OFF),
+  (r"(?:ill|i\s+will|let\s+me)\s+(?:take|set|handle|do|control|manage)\s+(?:over\s+)?the\s+speed", DRIVE_OFF),
+  (r"(?:i\s+got|ive\s+got|i\s+have)\s+(?:it|the\s+speed)", DRIVE_OFF),
+  (r"are\s+you\s+(?:still\s+)?(?:driving|setting\s+the\s+speed|following\s+the\s+signs)", DRIVE_ASK),
+  (r"whos\s+driving", DRIVE_ASK),
+]
+
+
+def parse_drive(text: str) -> str | None:
+  t = _strip_address(normalize(text))
+  for pat, what in _DRIVE:
+    if re.search(rf"{_DRIVE_LEAD}{pat}{_DRIVE_TAIL}", t):
+      return what
+  return None
+
+
+def parse_drive_objection(text: str) -> str:
+  """What he said after "Okay, I've got the speed": FINE, NO or UNCLEAR."""
+  t = _strip_address(normalize(text))
+  what = parse_drive(t)
+  if not t or _FINE_ONLY.match(t) or parse_confirm(t) is True or what == DRIVE_ON:
+    return FINE
+  return NO if what == DRIVE_OFF or _has(t, _OBJECT) else UNCLEAR
+
+
 def _strip_address(t: str) -> str:
   # Strip a leading address ("kestrel", "hey kestrel", "k") left in the transcript.
   t = re.sub(r"^(?:hey\s+)?(?:kestrel|k)\s+", "", t)

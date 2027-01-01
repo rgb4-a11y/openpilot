@@ -5,13 +5,14 @@ import ssl
 from websocket import WebSocketConnectionClosedException, WebSocketTimeoutException
 
 from openpilot.common.swaglog import cloudlog
-from openpilot.sunnypilot.kestrel import callouts
+from openpilot.sunnypilot.kestrel import callouts, you_drive
 
 PHRASE_DIR = "/data/media/0/kestrel/phrases"
 LINES = {
   "offline": "I'm not online yet. Try me again in a minute.",
   "clock": "My clock isn't set yet. Try me again in a minute.",
   **callouts.LINES,   # said the moment they happen, so they can't wait for the network either
+  **you_drive.LINES,
 }
 
 

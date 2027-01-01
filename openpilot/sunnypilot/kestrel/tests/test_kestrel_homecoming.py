@@ -164,7 +164,7 @@ def test_home_file(k):
 class SM(dict):
   def __init__(self, **kw):
     super().__init__(kw)
-    self.updated = {s: s in kw for s in ("carState", "selfdriveState", "carControl", "gpsLocation", "gpsLocationExternal")}
+    self.updated = {s: s in kw for s in ("carState", "carStateSP", "selfdriveState", "carControl", "gpsLocation", "gpsLocationExternal")}
 
 
 def car(gear):

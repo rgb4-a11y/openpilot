@@ -455,6 +455,18 @@ struct CarStateSP @0xb86e6369214c01c8 {
   speedLimit @0 :Float32;
   leftBlinkerLever @1 :BlinkerLever;
   rightBlinkerLever @2 :BlinkerLever;
+  signLimit @3 :Float32;  # m/s, 0 unless the limit in force was read from a sign
+  limitSource @4 :LimitSource;
+
+  # rbpilot: where the speed limit the car shows came from
+  enum LimitSource {
+    unknown @0;  # car doesn't tell
+    none @1;     # no limit shown
+    sign @2;     # read from a sign
+    school @3;   # read from a school zone sign, which may only apply at certain hours
+    map @4;      # copied from the map
+    unclear @5;
+  }
 
   # rbpilot: how the driver used the turn signal lever, for cars that report the lever itself
   enum BlinkerLever {
