@@ -84,6 +84,7 @@ class Uploader:
 
     self.immediate_folders = ["crash/", "boot/"]
     self.immediate_priority = {"qlog": 0, "qlog.zst": 0, "qcamera.ts": 1}
+    self.driver_camera = "dcamera.hevc"  # rbpilot: to our own server too (only recorded with RecordFront on)
 
   def list_upload_files(self, metered: bool) -> Iterator[tuple[str, str, str]]:
     r = self.params.get("AthenadRecentlyViewedRoutes")
@@ -119,6 +120,9 @@ class Uploader:
           if logdir in self.immediate_folders and (datetime.datetime.now() - datetime.datetime.fromtimestamp(ctime)) < dt:
             continue
 
+          if name == self.driver_camera:  # ~38 MB a minute
+            continue
+
           if name == "qcamera.ts" and not any(logdir.startswith(r.split('|')[-1]) for r in requested_routes):
             continue
 
@@ -133,6 +137,11 @@ class Uploader:
 
     for name, key, fn in upload_files:
       if name in self.immediate_priority:
+        return name, key, fn
+
+    # the big files go last, so they never hold up the logs and the small road video
+    for name, key, fn in upload_files:
+      if name == self.driver_camera:
         return name, key, fn
 
     return None

@@ -20,7 +20,9 @@ import threading
 import time
 
 from functools import partial
-from openpilot.system.athena.rpc import boolean, dict_of, dispatcher, list_of, regex
+from openpilot.cereal.services import SERVICE_LIST
+from openpilot.system.athena import athenad
+from openpilot.system.athena.rpc import boolean, dict_of, dispatcher, integer, list_of, one_of, regex
 from openpilot.common.params import Params, ParamKeyType
 from openpilot.common.realtime import set_core_affinity
 from openpilot.common.swaglog import cloudlog
@@ -67,7 +69,28 @@ BLOCKED_PARAMS = {
   "HasAcceptedTermsSP",
   "OnroadCycleRequested",      # Prevent remote cycle trigger
   "ParamsVersion",         # Device-managed version counter
+  "EnableSunnylinkUploader",  # rbpilot: recordings only go to our own server
+  "AthenadUploadQueue",       # rbpilot: the list of files to send, and where to
 }
+
+# rbpilot: recordings (road, driver camera, microphone) only go to our own connect server. athenad shares its remote
+# commands with this process, and these could send a recording, or live video and sound, to any address sunnylink names.
+RECORDING_METHODS = ("uploadFileToUrl", "uploadFilesToUrls", "listDataDirectory", "createClip", "getClipState", "deleteClip",
+                     "getClipChunk", "startStream")
+
+
+def is_recording_service(service: str) -> bool:
+  return service in ("rawAudioData", "thumbnail") or service.endswith("EncodeData")
+
+
+def block_recordings() -> None:
+  """Take the recording commands away from sunnylink. Only this process changes: athenad keeps them for our own server."""
+  for method in RECORDING_METHODS:
+    dispatcher.pop(method, None)
+
+  def getMessage(service: str, timeout: int = 1000) -> dict:
+    return athenad.getMessage(service, timeout)
+  dispatcher.add_method(getMessage, service=lambda s: one_of(*SERVICE_LIST)(s) and not is_recording_service(s), timeout=integer(0, 10_000))
 
 
 def handle_long_poll(ws: WebSocket, exit_event: threading.Event | None) -> None:
@@ -279,6 +302,7 @@ def startLocalProxy(global_end_event: threading.Event, remote_ws_uri: str, local
 def run_session(ws_uri: str, retries: int) -> None:
   # each connection gets a fresh process, as in athenad: killing it on a network change drops all of its sockets and threads at once
   die_with_parent()
+  block_recordings()
   start = time.monotonic()
   try:
     cloudlog.event("sunnylinkd.main.connecting_ws", ws_uri=ws_uri, retries=retries)

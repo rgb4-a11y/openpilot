@@ -74,6 +74,9 @@ class TestUploader(UploaderTestCase):
       keys += [f"boot/{self.seg_format2.format(i)}.zst" for i in seg2]
     keys += [f"{self.seg_format.format(i)}/qlog.zst" for i in seg1]
     keys += [f"{self.seg_format2.format(i)}/qlog.zst" for i in seg2]
+    # rbpilot: the driver camera goes to our own server, after everything small
+    keys += [f"{self.seg_format.format(i)}/dcamera.hevc" for i in seg1]
+    keys += [f"{self.seg_format2.format(i)}/dcamera.hevc" for i in seg2]
     return keys
 
   def test_upload(self):
@@ -88,7 +91,7 @@ class TestUploader(UploaderTestCase):
     assert not len(log_handler.upload_order) < len(exp_order), "Some files failed to upload"
     assert not len(log_handler.upload_order) > len(exp_order), "Some files were uploaded twice"
     for f_path in exp_order:
-      assert os.getxattr((Path(Paths.log_root()) / f_path).with_suffix(""), UPLOAD_ATTR_NAME) == UPLOAD_ATTR_VALUE, "All files not uploaded"
+      assert os.getxattr(Path(Paths.log_root()) / f_path.removesuffix(".zst"), UPLOAD_ATTR_NAME) == UPLOAD_ATTR_VALUE, "All files not uploaded"
 
     assert log_handler.upload_order == exp_order, "Files uploaded in wrong order"
 
@@ -104,7 +107,7 @@ class TestUploader(UploaderTestCase):
     assert not len(log_handler.upload_order) < len(exp_order), "Some files failed to upload"
     assert not len(log_handler.upload_order) > len(exp_order), "Some files were uploaded twice"
     for f_path in exp_order:
-      assert os.getxattr((Path(Paths.log_root()) / f_path).with_suffix(""), UPLOAD_ATTR_NAME) == UPLOAD_ATTR_VALUE, "All files not uploaded"
+      assert os.getxattr(Path(Paths.log_root()) / f_path.removesuffix(".zst"), UPLOAD_ATTR_NAME) == UPLOAD_ATTR_VALUE, "All files not uploaded"
 
     assert log_handler.upload_order == exp_order, "Files uploaded in wrong order"
 
@@ -121,7 +124,7 @@ class TestUploader(UploaderTestCase):
     assert not len(log_handler.upload_ignored) < len(exp_order), "Some files failed to ignore"
     assert not len(log_handler.upload_ignored) > len(exp_order), "Some files were ignored twice"
     for f_path in exp_order:
-      assert os.getxattr((Path(Paths.log_root()) / f_path).with_suffix(""), UPLOAD_ATTR_NAME) == UPLOAD_ATTR_VALUE, "All files not ignored"
+      assert os.getxattr(Path(Paths.log_root()) / f_path.removesuffix(".zst"), UPLOAD_ATTR_NAME) == UPLOAD_ATTR_VALUE, "All files not ignored"
 
     assert log_handler.upload_ignored == exp_order, "Files ignored in wrong order"
 
@@ -145,7 +148,7 @@ class TestUploader(UploaderTestCase):
     assert not len(log_handler.upload_order) < len(exp_order), "Some files failed to upload"
     assert not len(log_handler.upload_order) > len(exp_order), "Some files were uploaded twice"
     for f_path in exp_order:
-      assert os.getxattr((Path(Paths.log_root()) / f_path).with_suffix(""), UPLOAD_ATTR_NAME) == UPLOAD_ATTR_VALUE, "All files not uploaded"
+      assert os.getxattr(Path(Paths.log_root()) / f_path.removesuffix(".zst"), UPLOAD_ATTR_NAME) == UPLOAD_ATTR_VALUE, "All files not uploaded"
 
     assert log_handler.upload_order == exp_order, "Files uploaded in wrong order"
 
@@ -156,6 +159,13 @@ class TestUploader(UploaderTestCase):
     for f_path in f_paths:
       fn = f_path.with_suffix(f_path.suffix.replace(".zst", ""))
       assert all(candidate[2] != str(fn) for candidate in uploader.list_upload_files(metered=False)), "Locked file selected for upload"
+
+  def test_driver_camera_waits_for_unmetered(self):
+    self.gen_files(lock=False, boot=False)
+    uploader = Uploader("0000000000000000", Paths.log_root())
+    for metered in (True, False):
+      names = [name for name, _, _ in uploader.list_upload_files(metered=metered)]
+      assert ("dcamera.hevc" in names) != metered
 
   def test_no_upload_with_xattr(self):
     f_paths = self.gen_files(lock=False, xattr=UPLOAD_ATTR_VALUE)

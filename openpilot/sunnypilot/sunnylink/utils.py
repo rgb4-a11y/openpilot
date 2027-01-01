@@ -24,8 +24,8 @@ def sunnylink_ready(params=None) -> bool:
 
 
 def use_sunnylink_uploader(params) -> bool:
-  """Check if the device is ready to use Sunnylink and the uploader is enabled."""
-  return not params.get_bool("NetworkMetered") and sunnylink_ready(params) and params.get_bool("EnableSunnylinkUploader")
+  """rbpilot: never. Recordings only go to our own connect server, whatever EnableSunnylinkUploader says."""
+  return False
 
 
 def sunnylink_need_register(params=None) -> bool:
